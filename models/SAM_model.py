@@ -197,8 +197,7 @@ class VideoSAM(nn.Module):
         prior_spatial = prior_embed.transpose(1, 2).reshape(B, self.embed_dim, H_grid, W_grid)
 
         # 2. Process Frame
-        img_enc = F.interpolate(image, size=(256,256), mode='bilinear', align_corners=False)
-        img_feat = self.image_encoder(img_enc)
+        img_feat = self.image_encoder(image)
         img_feat = self.adaptive_pool(img_feat)
             
         # 3. Combine and generate mask

@@ -140,7 +140,11 @@ class CLIPWrapper(nn.Module):
         x = x.mean(dim=1)
         x = self.final_ln(x)
         text_features = self.projection(x)
+        text_features = F.normalize(text_features, dim=-1)
+
         _, global_vec = self.image_encoder(images)
+        global_vec = F.normalize(global_vec, dim=-1)
+
         return text_features, global_vec, self.logit_scale.exp()
     
     def load_weights(self, wrapper_filename, img_filename, txt_filename):

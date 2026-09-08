@@ -13,11 +13,28 @@ import requests
 import time
 import random
 import datetime
+from urllib.parse import urlparse
 
+_HF_HOSTS = ("huggingface.co", "hf.co")
+
+def _is_hf_host(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host == "huggingface.co" or host == "hf.co" or host.endswith(".huggingface.co") or host.endswith(".hf.co")
+
+# These patches exist to make Hugging Face Hub calls (model/dataset metadata,
+# HF-hosted file downloads) resilient to HF's ~5-minute rate-limit quota. They must
+# NOT apply their long default timeout / HF-quota retry-sleep to arbitrary
+# non-HF requests (e.g. LAION's per-image fetches to random external hosts in
+# data/custom400m.py, which pass their own short, explicit timeout) — doing so
+# previously meant a single slow/rate-limited image host could stall the whole
+# LAION download for up to an hour (clobbered timeout) or ~105 minutes (HF-quota
+# retry loop applied to a non-HF 429), with the loop then repeating per batch.
 _original_send = requests.Session.send
 def _patched_send(self, request, **kwargs):
-    kwargs['timeout'] = 3600
-    for attempt in range(15): 
+    kwargs.setdefault('timeout', 3600)
+    if not _is_hf_host(request.url):
+        return _original_send(self, request, **kwargs)
+    for attempt in range(15):
         response = _original_send(self, request, **kwargs)
         if response.status_code == 429:
             sleep_duration = 310 + random.uniform(0, 120)
@@ -31,7 +48,7 @@ requests.Session.send = _patched_send
 
 _original_request = requests.Session.request
 def _patched_request(self, method, url, **kwargs):
-    kwargs['timeout'] = 3600
+    kwargs.setdefault('timeout', 3600)
     return _original_request(self, method, url, **kwargs)
 requests.Session.request = _patched_request
 
@@ -47,8 +64,11 @@ from models.clip_model import create_text_encoder, create_image_encoder, CLIPWra
 from models.prior_model import create_prior, PriorLoss
 from models.SAM_model import iou_loss, create_SAM
 from models.distill_model import create_Student
-from data.custom400m import adaptive_collate, get_laion_dataset
-from data.segmentation import SAM_adaptive_collate, get_segmentation_dataset
+from data.custom400m import adaptive_collate, get_laion_dataset, LAION_LOCAL_DEFAULT_DIR
+from data.segmentation import (
+    SAM_adaptive_collate, SAM_adaptive_collate_with_sam3,
+    SegmentationDataset, get_segmentation_dataset,
+)
 import math
 from torch.optim.lr_scheduler import LambdaLR
 
@@ -58,11 +78,11 @@ HYPERPARAMS = {
     "PRIOR_EPOCHS": 2,
     "SAM_DECODER_EPOCHS": 1,
     "TEACHER_STUDENT_EPOCHS": 2,
-    "CLIP_LR": 0.002,
-    "PRIOR_LR": 0.0005,
-    "DECODER_LR": 0.0001, # For SAM Decoder training
-    "TEACHER_LR": 0.00001, # For teacher fine-tuning during student training
-    "STUDENT_LR": 0.0001,
+    "CLIP_LR": 0.0008549884092168096 * 15 * 6,
+    "PRIOR_LR": 0.0008905949265036841 * 15 * 6,
+    "DECODER_LR": 0.00016307606821852968 * 15 * 6, # For SAM Decoder training
+    "TEACHER_LR": 1.2712963218218995e-05 * 15 * 6, # For teacher fine-tuning during student training
+    "STUDENT_LR": 0.009247940248248328 * 15 * 6,
     "CLIP_WEIGHT_DECAY": 0.0009239627275656261,
     "PRIOR_WEIGHT_DECAY":   3.0316183452561147e-06,
     "DECODER_WEIGHT_DECAY": 0.002503434387763064,
@@ -70,12 +90,17 @@ HYPERPARAMS = {
     "STUDENT_WEIGHT_DECAY": 0.008092493298107342,
     "WARMUP_STEPS": 1000,
     "MIN_LR_RATIO": 0.01,
-    "LAION_VAL_SIZE": 10000,
+    "LAION_VAL_SIZE": int(os.environ.get("LAION_VAL_SIZE", 10000)),
     "CLIP_BATCH_SIZE": 32,
     "PRIOR_BATCH_SIZE": 32,
     "DECODER_BATCH_SIZE": 1,
-    "STUDENT_BATCH_SIZE": 64,
-    "LAION_TOTAL_SAMPLES": 200000,
+    "STUDENT_BATCH_SIZE": 1,
+    # Records actually loaded into RAM per rank by LAIONDataset (reader is not lazy
+    # yet). Override with env LAION_TOTAL_SAMPLES; must be <= the count present in
+    # the on-disk train.jsonl.gz. Default 200000 is a smoke-test size, not the
+    # full ~40M corpus.
+    "LAION_TOTAL_SAMPLES": int(os.environ.get("LAION_TOTAL_SAMPLES", 200000)),
+    "LAION_DOWNLOAD_WORKERS": 16,
     "SEG_VAL_SIZE": 2000,
     "SAVE_FREQ": 50,
     "CHECKPOINT_DIR": "weights",
@@ -269,6 +294,12 @@ def train_clip(train_dataset, val_dataset, text_start_weights, img_start_weights
 
             loss.backward()
             optimizer.step()
+            # Clamp the learned temperature to ln(100), as in the CLIP paper. Left
+            # unclamped, logit_scale can run away early in training (when embeddings
+            # start out close to random) and let the model shrink the loss by
+            # cranking up the scale instead of actually improving alignment.
+            with torch.no_grad():
+                clip_model.module.logit_scale.clamp_(0, math.log(100))
             scheduler.step()
             total_loss += loss.item()
 
@@ -715,7 +746,8 @@ def train_SAM_decoder(train_dataloader, val_dataloader, start_weights, run: wand
 
 # ======== SAM Student Training ========
 def train_student(train_dataloader, val_dataloader, teacher_start_weights, student_start_weights,
-                   ablation_student_start_weights, run:wandb, start_epoch = 0, start_batch = 0):
+                   ablation_student_start_weights, sam3_student_start_weights,
+                   run:wandb, start_epoch = 0, start_batch = 0):
     if is_main_process():
         print("\n=== Training Student (with Teacher Fine-tuning) ===")
     local_device = torch.device(f'cuda:{int(os.environ["LOCAL_RANK"])}') if "LOCAL_RANK" in os.environ else device
@@ -775,6 +807,17 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
     # distillation term, ground-truth supervision only) — for comparing against the
     # distilled student's performance.
     ablation_student = create_Student().to(local_device)
+    # SAM3-distilled student: a third, separate student instance oriented toward a
+    # frozen, external SAM 3 model instead of `teacher` (this repo's own, co-trained
+    # SAM decoder). Uses the exact same loss shape as the codistillation `student`
+    # (compute_distill_loss), just fed SAM 3's precomputed mask (from
+    # data/generate_sam3_ground_truth.py, via the dataloader's 4th element) as the
+    # "teacher" side instead of a live forward pass -- SAM 3 itself is never loaded
+    # or run here, only its offline output is consumed. When a sample has no SAM 3
+    # ground truth for the caption it was given (not yet generated, or no confident
+    # match), the real ground-truth mask is used in its place, which makes that
+    # term degenerate to plain supervised training for that one step.
+    sam3_student = create_Student().to(local_device)
 
     if start_epoch > 0:
         if os.path.exists(student_start_weights):
@@ -783,18 +826,23 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                 teacher.sam_decoder.load_weights(teacher_start_weights)
             if os.path.exists(ablation_student_start_weights):
                 ablation_student.load_weights(ablation_student_start_weights)
+            if os.path.exists(sam3_student_start_weights):
+                sam3_student.load_weights(sam3_student_start_weights)
         else:
             start_epoch = 0
             start_batch = 0
 
     student = DDP(student, device_ids=[int(os.environ["LOCAL_RANK"])])
     ablation_student = DDP(ablation_student, device_ids=[int(os.environ["LOCAL_RANK"])])
+    sam3_student = DDP(sam3_student, device_ids=[int(os.environ["LOCAL_RANK"])])
 
     optimizer_teacher_finetune = torch.optim.Adam(teacher.sam_decoder.parameters(), lr=HYPERPARAMS["TEACHER_LR"], weight_decay=HYPERPARAMS["TEACHER_WEIGHT_DECAY"])
     optimizer_student = torch.optim.Adam(student.parameters(), lr=HYPERPARAMS["STUDENT_LR"], weight_decay=HYPERPARAMS["STUDENT_WEIGHT_DECAY"])
     # Same LR/weight decay/optimizer type as the distilled student — the only
     # intended difference between the two is the loss they're trained on.
     optimizer_ablation_student = torch.optim.Adam(ablation_student.parameters(), lr=HYPERPARAMS["STUDENT_LR"], weight_decay=HYPERPARAMS["STUDENT_WEIGHT_DECAY"])
+    # Same again for the SAM3-distilled student — only the distillation target differs.
+    optimizer_sam3_student = torch.optim.Adam(sam3_student.parameters(), lr=HYPERPARAMS["STUDENT_LR"], weight_decay=HYPERPARAMS["STUDENT_WEIGHT_DECAY"])
 
     estimated_total_steps = HYPERPARAMS["TEACHER_STUDENT_EPOCHS"] * 2000
     scheduler_teacher = create_lr_warmup_cosine_scheduler(
@@ -806,12 +854,16 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
     scheduler_ablation_student = create_lr_warmup_cosine_scheduler(
         optimizer_ablation_student, HYPERPARAMS["WARMUP_STEPS"], estimated_total_steps, HYPERPARAMS["MIN_LR_RATIO"]
     )
+    scheduler_sam3_student = create_lr_warmup_cosine_scheduler(
+        optimizer_sam3_student, HYPERPARAMS["WARMUP_STEPS"], estimated_total_steps, HYPERPARAMS["MIN_LR_RATIO"]
+    )
     if start_epoch > 0 or start_batch > 0:
         skip_steps = start_epoch * 2000 + start_batch
         for _ in range(skip_steps):
             scheduler_teacher.step()
             scheduler_student.step()
             scheduler_ablation_student.step()
+            scheduler_sam3_student.step()
 
     if dist.is_initialized():
         dist.barrier()
@@ -822,10 +874,12 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
         teacher.sam_decoder.train()
         student.train()
         ablation_student.train()
+        sam3_student.train()
 
         total_teacher_loss = 0.0
         total_student_loss = 0.0
         total_ablation_loss = 0.0
+        total_sam3_student_loss = 0.0
         batch_count = 0
 
         for batch_idx, batch in enumerate(train_dataloader):
@@ -834,31 +888,44 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                 continue
             if batch is None: continue
 
-            images, true_masks, texts = batch
+            images, true_masks, texts, sam3_masks = batch
 
             current_batch_teacher_loss_sum = 0
             current_batch_student_loss_sum = 0
             current_batch_ablation_loss_sum = 0
+            current_batch_sam3_student_loss_sum = 0
             num_samples_in_batch = 0
 
             optimizer_teacher_finetune.zero_grad()
             optimizer_student.zero_grad()
             optimizer_ablation_student.zero_grad()
+            optimizer_sam3_student.zero_grad()
 
-            for img, mask, txt in zip(images, true_masks, texts):
+            for img, mask, txt, sam3_mask in zip(images, true_masks, texts, sam3_masks):
                 mask = mask.to(local_device).float()
                 img = img.to(local_device)
                 txt = txt.to(local_device)
+                # One SAM 3 ground-truth mask per sample (matching whichever
+                # persona caption txt is for), reused across every frame t of a
+                # video sample -- the same simplification SA-V's captions
+                # themselves already make (one caption per object, from one
+                # representative frame). None (not yet generated, or no
+                # confident match) falls back to the real ground-truth mask,
+                # which makes compute_distill_loss degenerate to plain
+                # supervised training for that sample.
+                sam3_target = sam3_mask.to(local_device).float().unsqueeze(0) if sam3_mask is not None else None
 
                 T = img.shape[1]
                 mem_t = teacher.init_memory(img.shape[0], local_device)
                 mem_s = student.module.init_memory(img.shape[0], local_device)
                 mem_a = ablation_student.module.init_memory(img.shape[0], local_device)
+                mem_3 = sam3_student.module.init_memory(img.shape[0], local_device)
 
                 for t in range(T):
                     teacher_out, mem_t_new = teacher.forward_frame(img[:, t], txt, mem_t, t)
                     student_out, mem_s_new = student.forward(img[:, t], txt, mem_s, t)
                     ablation_out, mem_a_new = ablation_student.forward(img[:, t], txt, mem_a, t)
+                    sam3_student_out, mem_3_new = sam3_student.forward(img[:, t], txt, mem_3, t)
 
                     with torch.no_grad():
                         teacher_out_for_student = teacher_out.detach()
@@ -867,85 +934,108 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                     student_loss = student.module.compute_distill_loss(student_out, teacher_out_for_student, mask[:, t])
                     # No teacher influence whatsoever: ground-truth supervision only.
                     ablation_loss = iou_loss(ablation_out, mask[:, t])
+                    sam3_teacher_target = sam3_target if sam3_target is not None else mask[:, t]
+                    sam3_student_loss = sam3_student.module.compute_distill_loss(
+                        sam3_student_out, sam3_teacher_target, mask[:, t]
+                    )
 
                     teacher_loss.backward(retain_graph=True)
                     student_loss.backward()
                     ablation_loss.backward()
+                    sam3_student_loss.backward()
 
                     current_batch_teacher_loss_sum += teacher_loss.item()
                     current_batch_student_loss_sum += student_loss.item()
                     current_batch_ablation_loss_sum += ablation_loss.item()
+                    current_batch_sam3_student_loss_sum += sam3_student_loss.item()
 
                     mem_t = mem_t_new.detach()
                     mem_s = mem_s_new.detach()
                     mem_a = mem_a_new.detach()
+                    mem_3 = mem_3_new.detach()
                 num_samples_in_batch += 1
 
             optimizer_teacher_finetune.step()
             optimizer_student.step()
             optimizer_ablation_student.step()
+            optimizer_sam3_student.step()
             scheduler_teacher.step()
             scheduler_student.step()
             scheduler_ablation_student.step()
+            scheduler_sam3_student.step()
 
             batch_count += 1
             avg_batch_teacher_loss = current_batch_teacher_loss_sum / max(1, num_samples_in_batch)
             avg_batch_student_loss = current_batch_student_loss_sum / max(1, num_samples_in_batch)
             avg_batch_ablation_loss = current_batch_ablation_loss_sum / max(1, num_samples_in_batch)
+            avg_batch_sam3_student_loss = current_batch_sam3_student_loss_sum / max(1, num_samples_in_batch)
             total_teacher_loss += avg_batch_teacher_loss
             total_student_loss += avg_batch_student_loss
             total_ablation_loss += avg_batch_ablation_loss
+            total_sam3_student_loss += avg_batch_sam3_student_loss
 
             if batch_idx % 100 == 0 and is_main_process():
                 t_lr = scheduler_teacher.get_last_lr()[0]
                 s_lr = scheduler_student.get_last_lr()[0]
                 a_lr = scheduler_ablation_student.get_last_lr()[0]
-                print(f"Student Epoch {epoch+1}/{HYPERPARAMS['TEACHER_STUDENT_EPOCHS']} | Batch {batch_idx} | Teacher Loss: {avg_batch_teacher_loss:.4f}, Student Loss: {avg_batch_student_loss:.4f}, Ablation Loss: {avg_batch_ablation_loss:.4f}")
+                sam3_lr = scheduler_sam3_student.get_last_lr()[0]
+                print(f"Student Epoch {epoch+1}/{HYPERPARAMS['TEACHER_STUDENT_EPOCHS']} | Batch {batch_idx} | Teacher Loss: {avg_batch_teacher_loss:.4f}, Student Loss: {avg_batch_student_loss:.4f}, Ablation Loss: {avg_batch_ablation_loss:.4f}, SAM3-Distilled Loss: {avg_batch_sam3_student_loss:.4f}")
                 run.log({
                     "student_phase_batch_teacher_loss": avg_batch_teacher_loss,
                     "student_phase_batch_student_loss": avg_batch_student_loss,
                     "student_phase_batch_ablation_loss": avg_batch_ablation_loss,
+                    "student_phase_batch_sam3_student_loss": avg_batch_sam3_student_loss,
                     "student_phase_epoch": epoch + 1,
                     "student_phase_batch_idx": batch_idx,
                     "student_phase_teacher_lr": t_lr,
                     "student_phase_student_lr": s_lr,
-                    "student_phase_ablation_lr": a_lr
+                    "student_phase_ablation_lr": a_lr,
+                    "student_phase_sam3_student_lr": sam3_lr
                 })
 
             if batch_idx > 0 and batch_idx % HYPERPARAMS["SAVE_FREQ"] == 0 and is_main_process():
                 teacher.sam_decoder.eval()
                 student.eval()
                 ablation_student.eval()
-                val_t_loss, val_s_loss, val_a_loss = 0.0, 0.0, 0.0
+                sam3_student.eval()
+                val_t_loss, val_s_loss, val_a_loss, val_3_loss = 0.0, 0.0, 0.0, 0.0
                 num_val_samples = 0
                 with torch.no_grad():
                     for v_batch in val_dataloader:
                         if v_batch is None: continue
-                        v_images, v_true_masks, v_texts = v_batch
-                        for v_img, v_mask, v_txt in zip(v_images, v_true_masks, v_texts):
+                        v_images, v_true_masks, v_texts, v_sam3_masks = v_batch
+                        for v_img, v_mask, v_txt, v_sam3_mask in zip(v_images, v_true_masks, v_texts, v_sam3_masks):
                             v_mask = v_mask.to(local_device).float()
                             v_img = v_img.to(local_device)
                             v_txt = v_txt.to(local_device)
+                            v_sam3_target = v_sam3_mask.to(local_device).float().unsqueeze(0) if v_sam3_mask is not None else None
 
                             T = v_img.shape[1]
                             mem_t = teacher.init_memory(v_img.shape[0], local_device)
                             mem_s = student.module.init_memory(v_img.shape[0], local_device)
                             mem_a = ablation_student.module.init_memory(v_img.shape[0], local_device)
+                            mem_3 = sam3_student.module.init_memory(v_img.shape[0], local_device)
 
                             for t in range(T):
                                 teacher_out, mem_t = teacher.forward_frame(v_img[:, t], v_txt, mem_t, t)
                                 student_out, mem_s = student.forward(v_img[:, t], v_txt, mem_s, t)
                                 ablation_out, mem_a = ablation_student.forward(v_img[:, t], v_txt, mem_a, t)
+                                sam3_student_out, mem_3 = sam3_student.forward(v_img[:, t], v_txt, mem_3, t)
 
                                 val_t_loss += iou_loss(teacher_out, v_mask[:, t]).item()
                                 val_s_loss += student.module.compute_distill_loss(student_out, teacher_out, v_mask[:, t]).item()
                                 val_a_loss += iou_loss(ablation_out, v_mask[:, t]).item()
+                                v_sam3_teacher_target = v_sam3_target if v_sam3_target is not None else v_mask[:, t]
+                                val_3_loss += sam3_student.module.compute_distill_loss(
+                                    sam3_student_out, v_sam3_teacher_target, v_mask[:, t]
+                                ).item()
 
                             num_val_samples += 1
 
                 avg_t_val = val_t_loss / num_val_samples if num_val_samples > 0 else 999.9
                 avg_s_val = val_s_loss / num_val_samples if num_val_samples > 0 else 999.9
                 avg_a_val = val_a_loss / num_val_samples if num_val_samples > 0 else 999.9
+                avg_3_val = val_3_loss / num_val_samples if num_val_samples > 0 else 999.9
 
                 teacher.sam_decoder.module.store_weights(
                     HYPERPARAMS["CHECKPOINT_DIR"],
@@ -956,50 +1046,64 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                 ablation_student.module.store_weights(
                     HYPERPARAMS["CHECKPOINT_DIR"],
                     f"student_phase_student_ablation_epoch_{epoch+1}_batch_{batch_idx}_{avg_a_val:.4f}")
-                print(f"Saved Joint Phase partial epoch {epoch+1} batch {batch_idx}(Teacher Val Loss: {avg_t_val:.4f}, Student Val Loss: {avg_s_val:.4f}, Ablation Val Loss: {avg_a_val:.4f})")
+                sam3_student.module.store_weights(
+                    HYPERPARAMS["CHECKPOINT_DIR"],
+                    f"student_phase_student_sam3_epoch_{epoch+1}_batch_{batch_idx}_{avg_3_val:.4f}")
+                print(f"Saved Joint Phase partial epoch {epoch+1} batch {batch_idx}(Teacher Val Loss: {avg_t_val:.4f}, Student Val Loss: {avg_s_val:.4f}, Ablation Val Loss: {avg_a_val:.4f}, SAM3-Distilled Val Loss: {avg_3_val:.4f})")
 
                 teacher.sam_decoder.train()
                 student.train()
                 ablation_student.train()
+                sam3_student.train()
 
         if is_main_process():
             avg_epoch_teacher_loss = total_teacher_loss / batch_count if batch_count > 0 else 0
             avg_epoch_student_loss = total_student_loss / batch_count if batch_count > 0 else 0
             avg_epoch_ablation_loss = total_ablation_loss / batch_count if batch_count > 0 else 0
-            print(f"Student Epoch {epoch+1} Avg Losses - Teacher: {avg_epoch_teacher_loss:.4f}, Student: {avg_epoch_student_loss:.4f}, Ablation: {avg_epoch_ablation_loss:.4f}")
+            avg_epoch_sam3_student_loss = total_sam3_student_loss / batch_count if batch_count > 0 else 0
+            print(f"Student Epoch {epoch+1} Avg Losses - Teacher: {avg_epoch_teacher_loss:.4f}, Student: {avg_epoch_student_loss:.4f}, Ablation: {avg_epoch_ablation_loss:.4f}, SAM3-Distilled: {avg_epoch_sam3_student_loss:.4f}")
             teacher.sam_decoder.eval()
             student.eval()
             ablation_student.eval()
-            val_t_loss, val_s_loss, val_a_loss = 0.0, 0.0, 0.0
+            sam3_student.eval()
+            val_t_loss, val_s_loss, val_a_loss, val_3_loss = 0.0, 0.0, 0.0, 0.0
             num_val_samples = 0
             with torch.no_grad():
                 for v_batch in val_dataloader:
                     if v_batch is None: continue
-                    v_images, v_true_masks, v_texts = v_batch
-                    for v_img, v_mask, v_txt in zip(v_images, v_true_masks, v_texts):
+                    v_images, v_true_masks, v_texts, v_sam3_masks = v_batch
+                    for v_img, v_mask, v_txt, v_sam3_mask in zip(v_images, v_true_masks, v_texts, v_sam3_masks):
                         v_mask = v_mask.to(local_device).float()
                         v_img = v_img.to(local_device)
                         v_txt = v_txt.to(local_device)
+                        v_sam3_target = v_sam3_mask.to(local_device).float().unsqueeze(0) if v_sam3_mask is not None else None
 
                         T = v_img.shape[1]
                         mem_t = teacher.init_memory(v_img.shape[0], local_device)
                         mem_s = student.module.init_memory(v_img.shape[0], local_device)
                         mem_a = ablation_student.module.init_memory(v_img.shape[0], local_device)
+                        mem_3 = sam3_student.module.init_memory(v_img.shape[0], local_device)
 
                         for t in range(T):
                             teacher_out, mem_t = teacher.forward_frame(v_img[:, t], v_txt, mem_t, t)
                             student_out, mem_s = student.forward(v_img[:, t], v_txt, mem_s, t)
                             ablation_out, mem_a = ablation_student.forward(v_img[:, t], v_txt, mem_a, t)
+                            sam3_student_out, mem_3 = sam3_student.forward(v_img[:, t], v_txt, mem_3, t)
 
                             val_t_loss += iou_loss(teacher_out, v_mask[:, t]).item()
                             val_s_loss += student.module.compute_distill_loss(student_out, teacher_out, v_mask[:, t]).item()
                             val_a_loss += iou_loss(ablation_out, v_mask[:, t]).item()
+                            v_sam3_teacher_target = v_sam3_target if v_sam3_target is not None else v_mask[:, t]
+                            val_3_loss += sam3_student.module.compute_distill_loss(
+                                sam3_student_out, v_sam3_teacher_target, v_mask[:, t]
+                            ).item()
 
                         num_val_samples += 1
 
             avg_t_val = val_t_loss / num_val_samples if num_val_samples > 0 else 999.9
             avg_s_val = val_s_loss / num_val_samples if num_val_samples > 0 else 999.9
             avg_a_val = val_a_loss / num_val_samples if num_val_samples > 0 else 999.9
+            avg_3_val = val_3_loss / num_val_samples if num_val_samples > 0 else 999.9
             teacher.sam_decoder.module.store_weights(
                 HYPERPARAMS["CHECKPOINT_DIR"],
                 f"student_phase_teacher_epoch_{epoch+1}_complete_{avg_t_val:.4f}")
@@ -1009,30 +1113,90 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
             ablation_student.module.store_weights(
                 HYPERPARAMS["CHECKPOINT_DIR"],
                 f"student_phase_student_ablation_epoch_{epoch+1}_complete_{avg_a_val:.4f}")
-            print(f"Saved Joint Phase partial epoch {epoch+1} batch {batch_idx}(Teacher Val Loss: {avg_t_val:.4f}, Student Val Loss: {avg_s_val:.4f}, Ablation Val Loss: {avg_a_val:.4f})")
+            sam3_student.module.store_weights(
+                HYPERPARAMS["CHECKPOINT_DIR"],
+                f"student_phase_student_sam3_epoch_{epoch+1}_complete_{avg_3_val:.4f}")
+            print(f"Saved Joint Phase partial epoch {epoch+1} batch {batch_idx}(Teacher Val Loss: {avg_t_val:.4f}, Student Val Loss: {avg_s_val:.4f}, Ablation Val Loss: {avg_a_val:.4f}, SAM3-Distilled Val Loss: {avg_3_val:.4f})")
     if is_main_process():
         print("Student training completed.\n")
 
+def _laion_published(train_path, val_path):
+    # A plain existence check on the ".done" marker LAIONDataset._download_all
+    # writes on completion -- avoids decompressing and parsing a potentially
+    # 200k-line file on every 30s poll from every waiting rank.
+    return os.path.exists(train_path + ".done") and os.path.exists(val_path + ".done")
+
 def get_ddp_laion_datasets(hf_token):
-    # One process per NODE (not per GPU) downloads — every node ends up with its own
-    # full copy, matching the old sharded implementation's per-node concurrency scale
-    # (LAIONDataset caps concurrent fetches itself), instead of every GPU process on
-    # a node redundantly repeating the same download.
-    is_local_rank0 = int(os.environ.get("LOCAL_RANK", 0)) == 0
+    # LAION_LOCAL_DEFAULT_DIR is shared GPFS -- there's only one final train/val
+    # file, so exactly one process for the whole job (the global main process, not
+    # one per node) downloads it. A prior multi-node design had every node's local
+    # rank 0 claim disjoint chunks of the stream concurrently -- in principle real
+    # work-sharing, but in practice it meant many independent skip-to-arbitrary-
+    # position reads into the same shuffled, shard-backed stream, which forced
+    # repeated re-reads of the same underlying parquet shards and was enough load to
+    # make HuggingFace's CDN start timing out and returning 503s. A single,
+    # continuously-advancing reader (see LAIONDataset._download_all) doesn't have
+    # that problem, so we're back to one downloader -- slower, but the only version
+    # of this that has actually stayed up long enough to make progress.
+    #
+    # Every other rank polls the filesystem for the completed files instead of
+    # blocking on a dist.barrier(): a fresh 200k-sample download can legitimately
+    # run for many hours, long enough to blow past any sane NCCL collective
+    # watchdog timeout -- which previously aborted the entire process group once
+    # ranks waiting at a barrier here timed out.
     kwargs = dict(
         hf_token=hf_token,
         total_samples=HYPERPARAMS["LAION_TOTAL_SAMPLES"],
         val_size=HYPERPARAMS["LAION_VAL_SIZE"],
+        download_workers=HYPERPARAMS["LAION_DOWNLOAD_WORKERS"],
     )
-    if is_local_rank0:
+    train_path = os.path.join(LAION_LOCAL_DEFAULT_DIR, "train.jsonl.gz")
+    val_path = os.path.join(LAION_LOCAL_DEFAULT_DIR, "val.jsonl.gz")
+
+    if is_main_process():
         train_dataset = get_laion_dataset(split="train", **kwargs)
         val_dataset = get_laion_dataset(split="val", **kwargs)
+        # LAIONDataset._download_all writes the ".done" markers, but the
+        # "already complete on disk" path in __init__ returns without them. When
+        # the splits are pre-staged (offline builder output), that path is taken
+        # on every rank -- so the non-main ranks below would poll
+        # _laion_published() forever. Publish the markers here once the main rank
+        # has confirmed both splits load.
+        for _done_path in (train_path, val_path):
+            if not os.path.exists(_done_path + ".done"):
+                open(_done_path + ".done", "w").close()
+    else:
+        while not _laion_published(train_path, val_path):
+            time.sleep(30)
+        train_dataset = get_laion_dataset(split="train", **kwargs)
+        val_dataset = get_laion_dataset(split="val", **kwargs)
+
     if dist.is_initialized():
         dist.barrier()
-    if not is_local_rank0:
-        train_dataset = get_laion_dataset(split="train", **kwargs)
-        val_dataset = get_laion_dataset(split="val", **kwargs)
     return train_dataset, val_dataset
+
+def get_ddp_segmentation_datasets(val_size):
+    # SEG_LOCAL_DEFAULT_DIR/SA1B_RAW_DIR/SAV_RAW_DIR all live on shared GPFS, so
+    # unlike LAION (per-node local copies), only the global main process needs to
+    # build the cached train/val json.gz files — every other rank just reads them
+    # back once they exist. Without this gate, every rank on every node would race
+    # to rebuild the dataset from the raw tars concurrently.
+    #
+    # Returns the raw records lists (not SegmentationDataset instances) -- callers
+    # need two different views of the same split (a with_sam3_gt=False one for
+    # train_SAM_decoder, which must never see SAM 3 ground truth, and a
+    # with_sam3_gt=True one for train_student), and handing back the records lets
+    # both views share the same in-memory data instead of each re-reading and
+    # re-parsing the split file from disk.
+    if is_main_process():
+        seg_train_dataset = get_segmentation_dataset(split="train", val_size=val_size)
+        seg_val_dataset = get_segmentation_dataset(split="val", val_size=val_size)
+    if dist.is_initialized():
+        dist.barrier()
+    if not is_main_process():
+        seg_train_dataset = get_segmentation_dataset(split="train", val_size=val_size)
+        seg_val_dataset = get_segmentation_dataset(split="val", val_size=val_size)
+    return seg_train_dataset.records, seg_val_dataset.records
 
 def main(hf_token, wandb_key):
     setup_ddp()
@@ -1067,6 +1231,7 @@ def main(hf_token, wandb_key):
     teacher_start_weights, _, _ = get_latest_epoch_checkpoint(HYPERPARAMS['CHECKPOINT_DIR'], "student_phase_teacher")
     student_start_weights, student_start_epoch, student_start_batch = get_latest_epoch_checkpoint(HYPERPARAMS['CHECKPOINT_DIR'], "student_phase_student")
     ablation_student_start_weights, _, _ = get_latest_epoch_checkpoint(HYPERPARAMS['CHECKPOINT_DIR'], "student_phase_student_ablation")
+    sam3_student_start_weights, _, _ = get_latest_epoch_checkpoint(HYPERPARAMS['CHECKPOINT_DIR'], "student_phase_student_sam3")
 
     if clip_text_start_epoch < HYPERPARAMS["CLIP_EPOCHS"] or prior_start_epoch < HYPERPARAMS["PRIOR_EPOCHS"]:
         laion_train_dataset, laion_val_dataset = get_ddp_laion_datasets(hf_token)
@@ -1104,15 +1269,19 @@ def main(hf_token, wandb_key):
 
     if sam_decoder_start_epoch < HYPERPARAMS["SAM_DECODER_EPOCHS"] or student_start_epoch < HYPERPARAMS["TEACHER_STUDENT_EPOCHS"]:
         print("Initializing SA-1B/SA-V segmentation dataset...")
-        seg_train_dataset = get_segmentation_dataset(split="train", val_size=HYPERPARAMS["SEG_VAL_SIZE"])
-        seg_val_dataset = get_segmentation_dataset(split="val", val_size=HYPERPARAMS["SEG_VAL_SIZE"])
+        seg_train_records, seg_val_records = get_ddp_segmentation_datasets(HYPERPARAMS["SEG_VAL_SIZE"])
         if is_main_process():
-            print(f"[Segmentation] {len(seg_train_dataset)} train / {len(seg_val_dataset)} val samples")
+            print(f"[Segmentation] {len(seg_train_records)} train / {len(seg_val_records)} val samples")
 
         use_dist = dist.is_initialized()
 
         if sam_decoder_start_epoch < HYPERPARAMS["SAM_DECODER_EPOCHS"]:
             print("Starting SAM Decoder Training Phase")
+            # with_sam3_gt=False: teacher-only training must never see SAM 3 ground
+            # truth. Both views below share seg_train_records/seg_val_records by
+            # reference (see get_ddp_segmentation_datasets) -- no extra disk I/O.
+            seg_train_dataset = SegmentationDataset(split="train", preloaded_records=seg_train_records, with_sam3_gt=False)
+            seg_val_dataset = SegmentationDataset(split="val", preloaded_records=seg_val_records, with_sam3_gt=False)
             train_sampler = DistributedSampler(seg_train_dataset, shuffle=True) if use_dist else None
             train_dataloader = DataLoader(seg_train_dataset,
                                       batch_size=HYPERPARAMS["DECODER_BATCH_SIZE"],
@@ -1142,21 +1311,25 @@ def main(hf_token, wandb_key):
 
         if student_start_epoch < HYPERPARAMS["TEACHER_STUDENT_EPOCHS"]:
             print("Starting Student Training Phase")
-            train_sampler = DistributedSampler(seg_train_dataset, shuffle=True) if use_dist else None
-            train_dataloader = DataLoader(seg_train_dataset,
+            # with_sam3_gt=True: this is the one phase allowed to see SAM 3 ground
+            # truth, for the SAM3-distilled student.
+            seg_train_dataset_sam3 = SegmentationDataset(split="train", preloaded_records=seg_train_records, with_sam3_gt=True)
+            seg_val_dataset_sam3 = SegmentationDataset(split="val", preloaded_records=seg_val_records, with_sam3_gt=True)
+            train_sampler = DistributedSampler(seg_train_dataset_sam3, shuffle=True) if use_dist else None
+            train_dataloader = DataLoader(seg_train_dataset_sam3,
                                       batch_size=HYPERPARAMS["STUDENT_BATCH_SIZE"],
                                       shuffle=(train_sampler is None),
                                       sampler=train_sampler,
                                       num_workers=num_workers,
-                                      collate_fn=SAM_adaptive_collate,
+                                      collate_fn=SAM_adaptive_collate_with_sam3,
                                       pin_memory=True)
 
-            val_sampler = DistributedSampler(seg_val_dataset, shuffle=False) if use_dist else None
-            val_dataloader = DataLoader(seg_val_dataset,
+            val_sampler = DistributedSampler(seg_val_dataset_sam3, shuffle=False) if use_dist else None
+            val_dataloader = DataLoader(seg_val_dataset_sam3,
                                     batch_size=HYPERPARAMS["STUDENT_BATCH_SIZE"],
                                     shuffle=False,
                                     num_workers=num_workers,
-                                    collate_fn=SAM_adaptive_collate,
+                                    collate_fn=SAM_adaptive_collate_with_sam3,
                                     pin_memory=True,
                                     sampler=val_sampler)
             train_student(train_dataloader,
@@ -1164,6 +1337,7 @@ def main(hf_token, wandb_key):
                           teacher_start_weights=teacher_start_weights,
                           student_start_weights=student_start_weights,
                           ablation_student_start_weights=ablation_student_start_weights,
+                          sam3_student_start_weights=sam3_student_start_weights,
                           start_epoch=student_start_epoch,
                           start_batch=student_start_batch,
                           run=run)

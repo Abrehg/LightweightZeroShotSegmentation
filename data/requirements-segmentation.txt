@@ -1,0 +1,24 @@
+# requirements-segmentation.txt
+#
+# Dependencies for populate_segmentation_dataset.py specifically. Kept separate
+# from the main project's requirements.txt (and from requirements-laion.txt) on
+# purpose: this script is meant to be copied to and run on a different machine
+# entirely on its own, without the rest of this repo.
+#
+# Requires Python 3.9+ (matching the rest of this project, which targets 3.9.18).
+#
+# A GPU is strongly recommended for the captioning step (InstructBLIP-flan-t5-xl
+# is a multi-billion-parameter model) -- install a CUDA build of torch if you have
+# an NVIDIA GPU available; see https://pytorch.org/get-started/locally/. --skip-
+# captions builds the raw dataset without needing a GPU at all.
+#
+# Install with:
+#   pip install -r requirements-segmentation.txt
+
+torch
+torchvision
+transformers
+requests
+pillow
+numpy
+pycocotools

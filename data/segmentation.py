@@ -57,6 +57,23 @@ def SAM_adaptive_collate(batch):
     return list(images), list(masks), list(texts)
 
 
+def SAM_adaptive_collate_with_sam3(batch):
+    """Same as SAM_adaptive_collate but for a SegmentationDataset constructed with
+    with_sam3_gt=True, whose __getitem__ returns a 4th element: the SAM 3 ground-
+    truth mask tensor for whichever caption was picked that access, or None if
+    generate_sam3_ground_truth.py hasn't produced one for it (yet, or ever -- no
+    confident match). Only used by training stages that are meant to see SAM 3
+    ground truth (e.g. the SAM3-distilled student in train_student) -- never use
+    this for teacher-only training (train_SAM_decoder), which must not see it at
+    all; use plain SAM_adaptive_collate with with_sam3_gt=False there instead."""
+    images, masks, texts, sam3_masks = zip(*batch)
+    images = [
+        img.float().div(255.0) if img.dtype == torch.uint8 else img
+        for img in images
+    ]
+    return list(images), list(masks), list(texts), list(sam3_masks)
+
+
 # ---------------------------------------------------------------------------
 # Caption tri-state: None (not generated) -> [text, text, text, text] (pass 1,
 # for the user to inspect) -> [[ids...], [ids...], [ids...], [ids...]] (pass 2,
@@ -111,6 +128,14 @@ def decode_seg_mask(b64str: str) -> torch.Tensor:
     m = Image.open(io.BytesIO(base64.b64decode(b64str))).convert("L")
     arr = (np.array(m) > 127).astype(np.uint8)
     return torch.from_numpy(arr)
+
+
+def decode_sam3_mask_entry(entry):
+    """entry is None or {"mask": <b64 PNG>, "iou": <float>} (see
+    data/generate_sam3_ground_truth.py) -> None or uint8 HxW tensor."""
+    if entry is None:
+        return None
+    return decode_seg_mask(entry["mask"])
 
 
 def _rank_and_filter_masks(items, min_area_fraction: float):
@@ -182,6 +207,11 @@ def _process_sa1b_tar(tar_path, downscale_factor, jpeg_quality, min_area_fractio
                     "image": _encode_image_b64(small_img, jpeg_quality),
                     "masks": [_encode_mask_b64(_downscale_mask(m, downscale_factor)) for _, m in kept],
                     "captions": [None] * len(kept),
+                    # Parallel to "captions": sam3_masks[i] is None until
+                    # data/generate_sam3_ground_truth.py fills it in, then becomes a
+                    # per-persona list (one slot per caption in captions[i]) of either
+                    # None (no confident SAM 3 match) or {"mask": b64 PNG, "iou": float}.
+                    "sam3_masks": [None] * len(kept),
                 }
             except Exception:
                 continue
@@ -283,7 +313,9 @@ def _process_sav_video(jpeg_dir, annot_dir, downscale_factor, jpeg_quality, min_
         return None
 
     objects = [
-        {"object_id": oid, "rep_frame_idx": rep_idx, "captions": None}
+        # sam3_masks mirrors captions: None until generated, then a per-persona list
+        # like captions' own (see _process_sa1b_tar's sam3_masks comment).
+        {"object_id": oid, "rep_frame_idx": rep_idx, "captions": None, "sam3_masks": None}
         for oid, rep_idx in object_first_seen.items()
     ]
     return {"type": "video", "frames": frames_out, "objects": objects}
@@ -350,6 +382,18 @@ class SegmentationDataset(Dataset):
     SAM_adaptive_collate / the SAM training loop treat both sources identically.
     Each access randomly picks one of the sample's available (mask/object, caption)
     pairs, preferring ones that already have tokenized captions.
+
+    with_sam3_gt=True adds a 4th return element: the SAM 3 ground-truth mask
+    tensor for whichever caption got picked (or None if generate_sam3_ground_truth.py
+    hasn't produced one for it), for the SAM3-distilled student's loss. Use
+    SAM_adaptive_collate_with_sam3 instead of SAM_adaptive_collate when this is on.
+    Leave this False (the default) for teacher-only training -- that stage must not
+    see SAM 3 ground truth at all.
+
+    preloaded_records lets a caller that needs both a with_sam3_gt=True and a
+    with_sam3_gt=False view of the same split (e.g. train.py building loaders for
+    both train_SAM_decoder and train_student) hand in an already-loaded records
+    list instead of each view re-reading and re-parsing the split file from disk.
     """
     def __init__(
         self,
@@ -362,6 +406,8 @@ class SegmentationDataset(Dataset):
         jpeg_quality: int = SEG_JPEG_QUALITY,
         mask_area_threshold: float = SEG_MASK_AREA_THRESHOLD,
         seed: int = 42,
+        with_sam3_gt: bool = False,
+        preloaded_records=None,
     ):
         if split not in ("train", "val"):
             raise ValueError(f"Unknown split: {split}")
@@ -374,8 +420,11 @@ class SegmentationDataset(Dataset):
         self.jpeg_quality = jpeg_quality
         self.mask_area_threshold = mask_area_threshold
         self.seed = seed
+        self.with_sam3_gt = with_sam3_gt
 
-        if os.path.exists(self.local_path) and os.path.getsize(self.local_path) > 0:
+        if preloaded_records is not None:
+            self.records = preloaded_records
+        elif os.path.exists(self.local_path) and os.path.getsize(self.local_path) > 0:
             self.records = read_json_gz(self.local_path)
         else:
             self.records = self._build_all()
@@ -417,13 +466,27 @@ class SegmentationDataset(Dataset):
         return train_records if self.split == "train" else val_records
 
     def _pick_caption_tokens(self, captions_entry):
+        """Returns (tokens[1,seq], persona_index). persona_index is None when there
+        was no tokenized caption to pick from (fell back to a generic "object"
+        caption) -- with_sam3_gt callers use it to look up the matching sam3_masks
+        slot, since SAM 3 ground truth is generated per persona caption, same
+        indexing as captions_entry itself."""
         if captions_entry is not None and is_caption_tokenized(captions_entry):
             persona = random.randint(0, 3)
-            return torch.tensor(captions_entry[persona], dtype=torch.long).unsqueeze(0)
-        return CLIPTokenize("object")
+            return torch.tensor(captions_entry[persona], dtype=torch.long).unsqueeze(0), persona
+        return CLIPTokenize("object"), None
+
+    def _sam3_mask_for(self, sam3_masks_entry, persona):
+        """sam3_masks_entry is the sam3_masks[i] (image) or obj["sam3_masks"]
+        (video) field -- None until generated, else a per-persona list mirroring
+        captions_entry's indexing. Returns a decoded mask tensor or None."""
+        if not self.with_sam3_gt or persona is None or sam3_masks_entry is None:
+            return None
+        return decode_sam3_mask_entry(sam3_masks_entry[persona])
 
     def _get_image_item(self, rec):
         masks, captions = rec["masks"], rec["captions"]
+        sam3_masks = rec.get("sam3_masks")
         tokenized = [i for i, c in enumerate(captions) if is_caption_tokenized(c)]
         i = random.choice(tokenized if tokenized else list(range(len(masks))))
 
@@ -431,7 +494,12 @@ class SegmentationDataset(Dataset):
         mask = decode_seg_mask(masks[i])
         img_tensor = image.unsqueeze(0).unsqueeze(0)   # [1, T=1, C, H, W]
         mask_tensor = mask.unsqueeze(0).unsqueeze(0)    # [1, T=1, H, W]
-        return img_tensor, mask_tensor, self._pick_caption_tokens(captions[i])
+        tokens, persona = self._pick_caption_tokens(captions[i])
+
+        if not self.with_sam3_gt:
+            return img_tensor, mask_tensor, tokens
+        sam3_mask = self._sam3_mask_for(sam3_masks[i] if sam3_masks else None, persona)
+        return img_tensor, mask_tensor, tokens, sam3_mask
 
     def _get_video_item(self, rec):
         objects = rec["objects"]
@@ -451,7 +519,12 @@ class SegmentationDataset(Dataset):
 
         img_tensor = torch.stack(frame_imgs).unsqueeze(0)     # [1, T, C, H, W]
         mask_tensor = torch.stack(frame_masks).unsqueeze(0)   # [1, T, H, W]
-        return img_tensor, mask_tensor, self._pick_caption_tokens(obj["captions"])
+        tokens, persona = self._pick_caption_tokens(obj["captions"])
+
+        if not self.with_sam3_gt:
+            return img_tensor, mask_tensor, tokens
+        sam3_mask = self._sam3_mask_for(obj.get("sam3_masks"), persona)
+        return img_tensor, mask_tensor, tokens, sam3_mask
 
     def __len__(self):
         return len(self.records)

@@ -1,0 +1,20 @@
+# requirements-laion.txt
+#
+# Dependencies for populate_laion_dataset.py specifically. Kept separate from the
+# main project's requirements.txt on purpose: this script is meant to be copied to
+# and run on a different machine (one with normal, unrestricted internet access --
+# see the header of populate_laion_dataset.py for why) entirely on its own, without
+# the rest of this repo or its heavier dependencies (wandb, opencv, pycocotools,
+# torchvision, scikit-image, etc. are not needed here).
+#
+# Requires Python 3.9+ (matching the rest of this project, which targets 3.9.18;
+# nothing in populate_laion_dataset.py needs anything newer).
+#
+# Install with:
+#   pip install -r requirements-laion.txt
+
+torch
+transformers
+datasets
+requests
+pillow

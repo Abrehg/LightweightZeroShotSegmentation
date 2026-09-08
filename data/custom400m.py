@@ -2,8 +2,10 @@ import torch
 from torch.utils.data import Dataset
 import os
 import time
+import random
 import itertools
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from datasets import load_dataset
 from PIL import Image
 import requests
@@ -29,12 +31,15 @@ _CLIP_NORMALIZE = transforms.Normalize(mean=OPENAI_DATASET_MEAN, std=OPENAI_DATA
 # short side matches LAION_IMAGE_SIZE and center-cropped to
 # (LAION_IMAGE_SIZE, LAION_IMAGE_SIZE); captions are pre-tokenized so training never
 # re-runs the tokenizer. Each split (train/val) is stored as a single gzip-compressed
-# JSON array of {"image": base64 JPEG, "tokens": [...]} records under
-# LAION_LOCAL_DEFAULT_DIR. Constructing LAIONDataset (or calling get_laion_dataset)
-# is enough to get a usable dataset: if the local file for the requested split is
-# already there, it's just loaded; if not, it's downloaded in full right then and
-# there using the given hf_token. Callers (e.g. train.py) don't need a separate
-# download step.
+# JSON-lines file (one {"image": base64 JPEG, "tokens": [...]} record per line) under
+# LAION_LOCAL_DEFAULT_DIR -- records are appended one at a time as they're
+# successfully fetched, not buffered and written once at the end, so a crash,
+# preemption, or timeout partway through a multi-hour download loses at most the
+# single record that was in flight. Constructing LAIONDataset (or calling
+# get_laion_dataset) is enough to get a usable dataset: if the local file for the
+# requested split already has enough records, it's just loaded; if not, downloading
+# resumes right there using the given hf_token. Callers (e.g. train.py) don't need a
+# separate download step.
 # ============================================================================
 LAION_IMAGE_SIZE = 256
 LAION_JPEG_QUALITY = 85
@@ -87,6 +92,112 @@ def read_json_gz(path: str) -> list:
         return json.load(f)
 
 
+def read_jsonl_gz(path: str, limit: Optional[int] = None) -> list:
+    """Reads a gzip JSON-lines file. Tolerant of a truncated/corrupt trailing record
+    (e.g. from a process killed mid-write): returns whatever complete records parsed
+    successfully before the truncation instead of raising, so a crash loses at most
+    the one record that was in flight when it happened.
+
+    If limit is given, stops after that many records instead of reading (and holding
+    in memory) the whole file. The on-disk LAION dump can be far larger than any one
+    run needs -- the full sharded corpus is ~40M pairs -- and every record is a
+    base64 JPEG, so an unbounded read is ~15-20 KB * len(file) resident and OOMs well
+    before that. Callers that only need the first `target` records should pass it."""
+    records = []
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    break
+                if limit is not None and len(records) >= limit:
+                    break
+    except (EOFError, OSError):
+        pass
+    return records
+
+
+def _image_is_valid(img: Image.Image, min_size: int, max_aspect_ratio: float) -> bool:
+    w, h = img.size
+    return min(w, h) >= min_size and max(w / h, h / w) <= max_aspect_ratio
+
+
+@lru_cache(maxsize=None)
+def _resolve_laion_hf_dataset(hf_token):
+    # This is the expensive, network-resolving part of load_dataset() -- it hits the
+    # HF Hub API (GET /api/datasets/laion/relaion400m/revision/...) to resolve the
+    # dataset's file listing. Cached per-process so many chunk fetches within one
+    # download session share a single resolution instead of each re-hitting the API.
+    # Re-resolving once per 100-sample chunk (thousands of times across a long
+    # download, claimed concurrently by many nodes) previously hammered the
+    # cluster's HTTP proxy hard enough that it started failing every request routed
+    # through it -- including the per-image fetches, which is why those were nearly
+    # all failing too even though the actual image links were mostly fine.
+    return load_dataset("laion/relaion400m", split="train", streaming=True, token=hf_token)
+
+
+def _build_hf_stream(split: str, hf_token, val_size: int, seed: int, shuffle_buffer: int,
+                      skip_after_shuffle: int = 0):
+    hf_dataset = _resolve_laion_hf_dataset(hf_token)
+    if split == "train":
+        hf_dataset = hf_dataset.skip(val_size)
+        hf_dataset = hf_dataset.shuffle(seed=seed, buffer_size=shuffle_buffer)
+    else:
+        hf_dataset = hf_dataset.take(val_size)
+    # Deterministic given the same seed/val_size/shuffle_buffer, so a given
+    # skip_after_shuffle always lands on the same slice of the stream -- this is what
+    # lets multiple independent callers (a resumed download, or a distinct chunk
+    # claimed by another node) each land on their own disjoint slice with no overlap.
+    if skip_after_shuffle:
+        hf_dataset = hf_dataset.skip(skip_after_shuffle)
+    return hf_dataset
+
+
+def _fetch_and_process_sample(sample: dict, text_processor, min_size: int,
+                               max_aspect_ratio: float, sample_timeout: int,
+                               max_retries: int):
+    """Returns (record, failure_reason) -- exactly one of the two is None. Surfacing
+    the actual failure reason (timeout vs proxy error vs bad image, etc.) instead of
+    swallowing it is what let us tell a real per-image link-rot failure apart from
+    the whole download silently failing for an infrastructure reason (e.g. a
+    ProxyError meant every fetch was failing the same way, not that the images
+    themselves were bad)."""
+    last_error = "unknown error"
+    for attempt in range(max_retries):
+        try:
+            response = requests.get(sample['url'], timeout=sample_timeout)
+            if response.status_code != 200:
+                last_error = f"HTTP {response.status_code}"
+                raise ValueError(last_error)
+            img = Image.open(io.BytesIO(response.content)).convert("RGB")
+
+            if not _image_is_valid(img, min_size, max_aspect_ratio):
+                return None, "image too small or bad aspect ratio"
+
+            img = prepare_image_for_storage(img, size=LAION_IMAGE_SIZE)
+
+            tokens = sample['caption']
+            if text_processor:
+                tokens = text_processor(tokens)
+                if isinstance(tokens, torch.Tensor):
+                    tokens = tokens.squeeze(0).tolist()
+
+            return encode_sample_to_record(img, tokens), None
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e}"
+            # Back off before retrying the same host -- immediate retries on a
+            # rate-limited or struggling image host just add to the request
+            # storm instead of giving it a chance to recover.
+            if attempt < max_retries - 1:
+                time.sleep((2 ** attempt) + random.uniform(0, 1))
+            continue
+    return None, last_error
+
+
 class LAIONDataset(Dataset):
     """
     Unified LAION dataset handler. Just constructing it is enough:
@@ -137,103 +248,123 @@ class LAIONDataset(Dataset):
         self.max_retries = max_retries
         self.seed = seed
         self.shuffle_buffer = shuffle_buffer
-        # Caps concurrent fetches to roughly the same per-node scale the old
-        # sharded streaming implementation used (dl_workers = min(4, num_nodes)), so
-        # every node downloading the full dataset doesn't multiply cluster-wide
-        # request volume against LAION's image hosts by num_nodes.
+        # Kept modest so a single download session stays a sustained, well-behaved
+        # concurrent-request scale against LAION's external image hosts rather than
+        # a burst.
         self.download_workers = download_workers
 
-        if os.path.exists(self.local_path) and os.path.getsize(self.local_path) > 0:
-            self.records = read_json_gz(self.local_path)
+        target = val_size if split == "val" else total_samples
+        # Only ever need `target` records; cap the read so a large pre-staged dump
+        # (the assembled subset can hold millions) isn't fully loaded into RAM.
+        existing = read_jsonl_gz(self.local_path, limit=target) if os.path.exists(self.local_path) else []
+        if len(existing) >= target:
+            self.records = existing[:target]
         else:
             if not hf_token:
                 raise ValueError(
-                    f"No local LAION '{split}' data at {self.local_path} and no "
-                    f"hf_token was given to download it."
+                    f"No local LAION '{split}' data at {self.local_path} (only "
+                    f"{len(existing)}/{target} samples) and no hf_token was given "
+                    f"to download the rest."
                 )
             self.records = self._download_all()
 
     @property
     def local_path(self) -> str:
-        filename = "train.json.gz" if self.split == "train" else "val.json.gz"
+        filename = "train.jsonl.gz" if self.split == "train" else "val.jsonl.gz"
         return os.path.join(self.data_dir, filename)
 
     def _is_valid(self, img: Image.Image) -> bool:
-        w, h = img.size
-        return (
-            min(w, h) >= self.min_size and
-            max(w / h, h / w) <= self.max_aspect_ratio
-        )
+        return _image_is_valid(img, self.min_size, self.max_aspect_ratio)
 
-    def _hf_stream(self):
-        hf_dataset = load_dataset(
-            "laion/relaion400m", split="train", streaming=True, token=self.hf_token
-        )
-        if self.split == "train":
-            hf_dataset = hf_dataset.skip(self.val_size)
-            hf_dataset = hf_dataset.shuffle(seed=self.seed, buffer_size=self.shuffle_buffer)
-        else:
-            hf_dataset = hf_dataset.take(self.val_size)
-        return hf_dataset
+    def _hf_stream(self, skip_after_shuffle: int = 0):
+        # Lets a resumed download pick back up roughly where a prior attempt left
+        # off instead of re-fetching from the very start of the (seeded, so
+        # reproducible) shuffled stream.
+        return _build_hf_stream(self.split, self.hf_token, self.val_size, self.seed,
+                                 self.shuffle_buffer, skip_after_shuffle)
 
-    def _process_sample(self, sample: dict) -> Optional[dict]:
-        for _ in range(self.max_retries):
-            try:
-                response = requests.get(sample['url'], timeout=self.sample_timeout)
-                img = Image.open(io.BytesIO(response.content)).convert("RGB")
-
-                if not self._is_valid(img):
-                    return None
-
-                img = prepare_image_for_storage(img, size=LAION_IMAGE_SIZE)
-
-                tokens = sample['caption']
-                if self.text_processor:
-                    tokens = self.text_processor(tokens)
-                    if isinstance(tokens, torch.Tensor):
-                        tokens = tokens.squeeze(0).tolist()
-
-                return encode_sample_to_record(img, tokens)
-            except Exception:
-                continue
-        return None
+    def _process_sample(self, sample: dict):
+        return _fetch_and_process_sample(sample, self.text_processor, self.min_size,
+                                          self.max_aspect_ratio, self.sample_timeout,
+                                          self.max_retries)
 
     def _download_all(self) -> list:
-        """Streams and processes the entire configured split, then dumps it to
-        self.local_path. Assumes it must fetch the whole split (total_samples /
-        val_size), not a partial one. Fetches are done download_workers-at-a-time
-        (not one giant burst) so a node downloading the full dataset stays around the
-        same concurrent-request scale a single sharded worker used to be."""
+        """Streams and processes the configured split using a single continuously-
+        advancing iterator over the shuffled stream, appending each successfully-
+        fetched record to self.local_path (gzip JSON-lines) as soon as it's ready.
+        This is deliberately a single sequential pass, not many independent skip-to-
+        arbitrary-position reads: jumping into a shuffled, shard-backed streaming
+        dataset from many places at once (as an earlier multi-node chunked version
+        of this did) forces repeated re-reads of the same underlying parquet shards
+        and was enough load on its own to make HuggingFace's CDN start timing out
+        and returning 503s. One steady forward-moving reader avoids that.
+
+        Because every record is flushed to disk the moment it's fetched (not
+        buffered and written once at the end), a crash, preemption, or timeout
+        partway through a multi-hour download loses at most the single record that
+        was in flight -- the next call resumes from exactly the on-disk state, using
+        a small sidecar to remember how many stream items were consumed to produce
+        the records already on disk.
+        """
         os.makedirs(self.data_dir, exist_ok=True)
         target = self.val_size if self.split == "val" else self.total_samples
-        print(f"[LAION:{self.split}] No local copy at {self.local_path} — downloading "
-              f"{target} samples now ({self.download_workers} concurrent fetches).", flush=True)
+        progress_path = self.local_path + ".consumed"
 
-        records, failures = [], 0
-        last_logged = 0
+        records = read_jsonl_gz(self.local_path) if os.path.exists(self.local_path) else []
+        consumed = 0
+        if os.path.exists(progress_path):
+            try:
+                with open(progress_path) as f:
+                    consumed = int(f.read().strip())
+            except (OSError, ValueError):
+                consumed = 0
+
+        print(f"[LAION:{self.split}] {'Resuming' if records else 'Starting'} download at "
+              f"{self.local_path}: {len(records)}/{target} samples already collected "
+              f"({consumed} stream items consumed so far, {self.download_workers} "
+              f"concurrent fetches).", flush=True)
+
+        failures = 0
+        last_logged = len(records)
         t0 = time.time()
-        sample_iter = iter(self._hf_stream())
+        sample_iter = iter(self._hf_stream(skip_after_shuffle=consumed))
 
-        with ThreadPoolExecutor(max_workers=self.download_workers) as executor:
+        with gzip.open(self.local_path, "at", encoding="utf-8") as out_f, \
+             ThreadPoolExecutor(max_workers=self.download_workers) as executor:
             while len(records) < target:
                 batch = list(itertools.islice(sample_iter, self.download_workers))
                 if not batch:
                     break
-                for record in executor.map(self._process_sample, batch):
+                consumed += len(batch)
+                for sample, (record, reason) in zip(batch, executor.map(self._process_sample, batch)):
                     if record is not None:
+                        out_f.write(json.dumps(record) + "\n")
+                        out_f.flush()
                         records.append(record)
+                        print(f"[LAION:{self.split}] OK  {len(records)}/{target} "
+                              f"(consumed {consumed}, {failures} failed so far) — {sample.get('url', '?')}",
+                              flush=True)
                     else:
                         failures += 1
+                        print(f"[LAION:{self.split}] FAIL {len(records)}/{target} ({reason}) "
+                              f"(consumed {consumed}, {failures} failed so far) — {sample.get('url', '?')}",
+                              flush=True)
                 if len(records) - last_logged >= 1000:
                     last_logged = len(records)
                     elapsed = time.time() - t0
                     print(f"[LAION:{self.split}] {len(records)}/{target} "
                           f"({failures} failed) in {elapsed/60:.1f}m", flush=True)
+                with open(progress_path, "w") as f:
+                    f.write(str(consumed))
 
-        records = records[:target]
-        write_json_gz(self.local_path, records)
+        if os.path.exists(progress_path):
+            os.remove(progress_path)
+        # Cheap completion marker: lets other DDP ranks poll for "is this split
+        # ready" via a plain file-existence check instead of having to decompress
+        # and parse the (potentially 200k-line) dataset on every poll.
+        open(self.local_path + ".done", "w").close()
         print(f"[LAION:{self.split}] Done: {len(records)} samples -> {self.local_path}")
-        return records
+        return records[:target]
 
     def __len__(self):
         return len(self.records)

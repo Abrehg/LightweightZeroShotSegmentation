@@ -13,14 +13,15 @@
 # Fine-tune on Referring Expression Datasets
 # ============================================================
 # Run this AFTER the main train.py pipeline has completed.
-# Downloads / expects:
-#   - gRefCOCO: data/grefcoco/grefs(unc).json + instances.json
-#   - COCO images: data/images/train2014/
-#   - Ref-YouTube-VOS: data/ref-youtube-vos/train/{JPEGImages,Annotations}
-#                      data/ref-youtube-vos/meta_expressions/train/meta_expressions.json
+# Expects (run data/setup_tune_datasets.sh first -- shared GPFS scratch, not the
+# repo checkout; override via the same env vars if you customized them there):
+#   - gRefCOCO: ${GREFCOCO_LOCAL_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch/grefcoco}/grefs(unc).json + instances.json
+#   - COCO images: ${COCO_IMAGE_LOCAL_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch/coco_images/train2014}/
+#   - Ref-YouTube-VOS: ${REFYTVOS_LOCAL_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch/ref-youtube-vos}/train/{JPEGImages,Annotations}
+#                      .../meta_expressions/train/meta_expressions.json
 # ============================================================
 
-PROJECT_DIR="/gpfs/u/home/ZSIS/ZSISsrtk/barn/research"
+PROJECT_DIR="/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research"
 VENV_NAME="visEnv"
 WANDB_API_KEY="_"
 CHECKPOINT_DIR="$PROJECT_DIR/weights"
@@ -61,7 +62,7 @@ srun --ntasks=1 --ntasks-per-node=1 \
     --rdzv_id=$SLURM_JOB_ID \
     --rdzv_backend=c10d \
     --rdzv_endpoint=$MASTER_IP:$MASTER_PORT \
-    tuneModel.py \
+    Finetune.py \
     --checkpoint_dir "$CHECKPOINT_DIR" \
     --wandb_key "$WANDB_API_KEY"
 

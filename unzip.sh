@@ -3,8 +3,8 @@
 #SBATCH --qos=dcs-48hr
 #SBATCH --nodes=1
 #SBATCH --time=48:00:00
-#SBATCH --output=laion-unzip-%j.out
-#SBATCH --error=laion-unzip-%j.err
+#SBATCH --output=laion-unzip-slurm-%j.out
+#SBATCH --error=laion-unzip-slurm-%j.err
 #SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 

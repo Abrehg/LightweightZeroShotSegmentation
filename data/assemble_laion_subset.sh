@@ -3,8 +3,8 @@
 #SBATCH --qos=dcs-48hr
 #SBATCH --nodes=1
 #SBATCH --time=06:00:00
-#SBATCH --output=laion-subset-%j.out
-#SBATCH --error=laion-subset-%j.err
+#SBATCH --output=laion-subset-slurm-%j.out
+#SBATCH --error=laion-subset-slurm-%j.err
 #SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 

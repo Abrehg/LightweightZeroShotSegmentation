@@ -199,7 +199,19 @@ def count_jsonl_gz_records(path):
 # ============================================================================
 SEG_DOWNSCALE_FACTOR = 4
 SEG_JPEG_QUALITY = 85
-SEG_MASK_AREA_THRESHOLD = 0.05
+# A flat 5%-of-frame threshold was rejecting ~95% of SA-1B images outright --
+# SA-1B's masks are multi-granularity by design (whole object, part, sub-part
+# -- ~100/image on average), so in a cluttered scene even the largest mask
+# often didn't clear a whole-frame threshold. An unconditional "always keep
+# the N largest regardless of size" floor was tried as a fix and reverted --
+# it forced marginal, low-signal masks into every image and blew up total
+# kept-mask volume (and downstream captioning cost) well past what this
+# project (a training-methods case study, not a full-scale replication) needs.
+# Landed on simply lowering the threshold instead: only statistically
+# meaningful masks are kept, per image, with no artificial floor -- an image
+# can still end up with zero masks if literally none clear this bar, but at
+# 0.5% (vs. the original 5%) that should be rare rather than the norm.
+SEG_MASK_AREA_THRESHOLD = 0.005
 
 
 def is_caption_tokenized(entry):
@@ -252,7 +264,10 @@ def decode_seg_mask(b64str):
 
 def _rank_and_filter_masks(items, min_area_fraction):
     """items: [(key, bool HxW ndarray), ...] -> same, filtered to
-    area/total > min_area_fraction and sorted by area descending (variable count)."""
+    area/total > min_area_fraction and sorted by area descending (variable
+    count). Purely per-mask -- no minimum-count floor -- so an image/frame
+    ends up with however many masks are actually statistically significant,
+    including zero if none are (see SEG_MASK_AREA_THRESHOLD's comment)."""
     kept = []
     for key, mask in items:
         total = mask.shape[0] * mask.shape[1]
@@ -264,8 +279,11 @@ def _rank_and_filter_masks(items, min_area_fraction):
 
 
 def _open_tar(path):
-    mode = "r:gz" if path.endswith((".tar.gz", ".tgz")) else "r:"
-    return tarfile.open(path, mode)
+    # Don't trust the filename extension -- SA-1B's tars are actually gzip-
+    # compressed despite being named "sa_*.tar" (no .tar.gz/.tgz suffix), while
+    # SA-V's are genuinely uncompressed. "r:*" auto-detects from the actual
+    # stream contents instead of guessing from the name.
+    return tarfile.open(path, "r:*")
 
 
 def _process_sa1b_tar(tar_path, downscale_factor, jpeg_quality, min_area_fraction):
@@ -277,21 +295,50 @@ def _process_sa1b_tar(tar_path, downscale_factor, jpeg_quality, min_area_fractio
     with tar:
         members = tar.getmembers()
         json_members = [m for m in members if m.name.endswith(".json") and m.isfile()]
+        # O(1) name lookup instead of a linear scan through `members` per image --
+        # with ~11,000 images and ~22,000 members in a real SA-1B tar, the old
+        # `next(m for m in members if ...)` was O(images x members), the actual
+        # dominant cost of this function (confirmed by profiling: ~80% of total
+        # runtime on a 2000-image sample), not the mask decoding it was mistaken
+        # for. Building this dict once up front makes the per-image lookup O(1).
+        members_by_basename = {
+            os.path.basename(m.name): m for m in members if m.isfile()
+        }
 
-        for jm in json_members:
+        total_images = len(json_members)
+        progress_every = 500
+        t_start = time.time()
+        for img_idx, jm in enumerate(json_members):
+            if img_idx > 0 and img_idx % progress_every == 0:
+                elapsed = time.time() - t_start
+                rate = img_idx / elapsed if elapsed > 0 else 0
+                eta_sec = (total_images - img_idx) / rate if rate > 0 else float("inf")
+                print(f"    [progress] {img_idx}/{total_images} images "
+                      f"({rate:.1f} img/s, ~{eta_sec/60:.1f} min left in this tar)",
+                      flush=True)
             try:
                 data = json.load(tar.extractfile(jm))
                 image_name = data["image"]["file_name"]
-                image_member = next(
-                    (m for m in members if m.isfile() and os.path.basename(m.name) == image_name),
-                    None,
-                )
+                image_member = members_by_basename.get(image_name)
                 if image_member is None:
                     continue
+
+                img_meta = data.get("image", {})
+                total_px = (img_meta.get("width") or 0) * (img_meta.get("height") or 0)
 
                 mask_items = []
                 for ann_idx, ann in enumerate(data.get("annotations", [])):
                     try:
+                        # Cheap, exact pre-filter: a mask's pixel area can never
+                        # exceed its bounding box's area, so if the bbox alone is
+                        # already too small to pass min_area_fraction, the actual
+                        # decoded mask area is guaranteed to be too small too --
+                        # skip the expensive RLE decode entirely rather than
+                        # decoding it only to discard it in _rank_and_filter_masks.
+                        if total_px:
+                            bbox = ann.get("bbox")
+                            if bbox and (bbox[2] * bbox[3]) / total_px <= min_area_fraction:
+                                continue
                         rle = {"counts": ann["segmentation"]["counts"], "size": ann["segmentation"]["size"]}
                         mask_items.append((ann_idx, coco_mask.decode(rle).astype(bool)))
                     except Exception:
@@ -444,7 +491,10 @@ class CaptionGenerator:
         else:
             self.device = "cpu"
 
-        attn_implementation = "flash_attention_2" if self.device == "cuda" else "eager"
+        # sdpa (PyTorch's built-in scaled-dot-product attention) needs no extra
+        # package and works for InstructBLIP/Flan-T5; flash_attention_2 requires a
+        # separate flash-attn build and isn't supported for this model anyway.
+        attn_implementation = "sdpa" if self.device == "cuda" else "eager"
         self.compute_dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
 
         from transformers import InstructBlipProcessor, InstructBlipForConditionalGeneration
@@ -524,12 +574,18 @@ def _tokenize_entry(text_entry):
     return [clip_tokenize(text).squeeze(0).tolist() for text in text_entry]
 
 
-def _iter_caption_slots(records):
+def _iter_caption_slots(records, max_masks_per_image=None):
     """Yields (get_media, current_captions, set_captions) for every mask (image
-    records) / tracked object (video records) in the dataset."""
+    records) / tracked object (video records) in the dataset. Image masks are
+    stored largest-first, so max_masks_per_image keeps the largest K per image.
+    Uncaptioned masks beyond K are never picked by the loader while captioned
+    ones exist (data/segmentation.py's _get_image_item)."""
     for rec in records:
         if rec["type"] == "image":
-            for i in range(len(rec["masks"])):
+            n_masks = len(rec["masks"])
+            if max_masks_per_image:
+                n_masks = min(n_masks, max_masks_per_image)
+            for i in range(n_masks):
                 def get_media(rec=rec, i=i):
                     return decode_seg_image(rec["image"]), decode_seg_mask(rec["masks"][i])
 
@@ -551,7 +607,14 @@ def _iter_caption_slots(records):
                 yield get_media, obj["captions"], set_captions
 
 
-def process_captions_for_file(path, caption_generator_holder, device):
+def process_captions_for_file(path, caption_generator_holder, device, mode="all", checkpoint_every=0,
+                              max_masks_per_image=None):
+    """mode: "all" (tokenize previous raw text, then generate), "generate" (only
+    generate new raw text -- for chunked jobs, so nothing is tokenized before review),
+    or "tokenize" (only tokenize existing raw text, no model load).
+    checkpoint_every: rewrite the file atomically every N generated slots (0 = only
+    at the end), so a job cut off by a walltime limit keeps its progress.
+    max_masks_per_image: caption only the largest K masks of each image (None = all)."""
     if not os.path.exists(path):
         print(f"  {path} not found, skipping.")
         return
@@ -560,26 +623,31 @@ def process_captions_for_file(path, caption_generator_holder, device):
     tokenized_count, generated_count = 0, 0
 
     # Pass 2 (of the *previous* run's output): tokenize any raw text, delete it.
-    for _, captions, set_captions in _iter_caption_slots(records):
-        if is_caption_raw(captions):
-            set_captions(_tokenize_entry(captions))
-            tokenized_count += 1
+    if mode in ("all", "tokenize"):
+        for _, captions, set_captions in _iter_caption_slots(records):
+            if is_caption_raw(captions):
+                set_captions(_tokenize_entry(captions))
+                tokenized_count += 1
 
     # Pass 1 (of *this* run): generate captions for anything still empty.
-    for get_media, captions, set_captions in _iter_caption_slots(records):
-        if captions is not None:
-            continue
-        if caption_generator_holder[0] is None:
-            print(f"  Loading InstructBLIP captioning model on {device}...")
-            caption_generator_holder[0] = CaptionGenerator(device=device)
-        caption_generator = caption_generator_holder[0]
+    if mode in ("all", "generate"):
+        for get_media, captions, set_captions in _iter_caption_slots(records, max_masks_per_image):
+            if captions is not None:
+                continue
+            if caption_generator_holder[0] is None:
+                print(f"  Loading InstructBLIP captioning model on {device}...")
+                caption_generator_holder[0] = CaptionGenerator(device=device)
+            caption_generator = caption_generator_holder[0]
 
-        image, mask = get_media()
-        captions_out = [caption_generator.generate_all_captions(image, mask, p) for p in range(NUM_PERSONAS)]
-        set_captions(captions_out)
-        generated_count += 1
-        if generated_count % 100 == 0:
-            print(f"  {os.path.basename(path)}: {generated_count} new caption sets generated...", flush=True)
+            image, mask = get_media()
+            captions_out = [caption_generator.generate_all_captions(image, mask, p) for p in range(NUM_PERSONAS)]
+            set_captions(captions_out)
+            generated_count += 1
+            if generated_count % 100 == 0:
+                print(f"  {os.path.basename(path)}: {generated_count} new caption sets generated...", flush=True)
+            if checkpoint_every and generated_count % checkpoint_every == 0:
+                write_json_gz(path, records)
+                print(f"  {os.path.basename(path)}: checkpointed after {generated_count} new caption sets.", flush=True)
 
     if tokenized_count or generated_count:
         write_json_gz(path, records)
@@ -598,16 +666,26 @@ def _read_links_file(path):
         return [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
 
 
+def _url_key(url):
+    """Stable identity for a tar link: its filename with any query string stripped
+    (Meta's pre-signed URLs carry an expiry signature in the query). Dedup keys on
+    this, not the full URL, so a links file regenerated with fresh signatures
+    doesn't re-download and re-process tars already in the pool."""
+    return os.path.basename(url.split("?")[0]) or url
+
+
 def _load_processed_urls(sidecar_path):
     if not os.path.exists(sidecar_path):
         return set()
     with open(sidecar_path) as f:
-        return {line.strip() for line in f if line.strip()}
+        # Normalize through _url_key so sidecars written by older runs (which
+        # stored the full signed URL) still match.
+        return {_url_key(line.strip()) for line in f if line.strip()}
 
 
 def _mark_url_processed(sidecar_path, url):
     with open(sidecar_path, "a") as f:
-        f.write(url + "\n")
+        f.write(_url_key(url) + "\n")
 
 
 def _download_file(url, dest_path, chunk_size=1024 * 1024, timeout=60, max_retries=3):
@@ -654,7 +732,7 @@ def _download_and_process_links(dataset_name, links, data_dir, pool_path, proces
                                  process_fn, downscale_factor, jpeg_quality, mask_area_threshold,
                                  keep_raw_tars, download_workers=3):
     already_done = _load_processed_urls(processed_path)
-    todo = [u for u in links if u not in already_done]
+    todo = [u for u in links if _url_key(u) not in already_done]
     if not todo:
         print(f"[{dataset_name}] All {len(links)} link(s) already processed.")
         return
@@ -678,14 +756,38 @@ def _download_and_process_links(dataset_name, links, data_dir, pool_path, proces
     # sequential rather than also parallelized, since it's CPU/disk heavy and
     # running several at once would contend for both. Only the network fetch
     # itself overlaps with processing.
+    #
+    # The prefetch window is submitted incrementally (at most download_workers
+    # in flight/queued at once), not all of `todo` upfront: submitting
+    # everything upfront lets ThreadPoolExecutor's single/few worker thread(s)
+    # keep pulling the next download the instant one finishes, regardless of
+    # whether the main thread has consumed/deleted the previous one yet. When
+    # processing (CPU-bound, one image at a time) is slower than downloading a
+    # tar, that races arbitrarily far ahead of processing and fills the disk
+    # with completed-but-unprocessed tars well past the intended
+    # `download_workers x largest_tar` budget -- this is what filled every
+    # worker's data disk during the first real run.
     with concurrent.futures.ThreadPoolExecutor(max_workers=download_workers) as executor:
-        futures = {i: executor.submit(_download_file, url, dest_path_for(i, url))
-                   for i, url in enumerate(todo)}
+        futures = {}
+        next_to_submit = 0
+
+        def _submit_next():
+            nonlocal next_to_submit
+            if next_to_submit < len(todo):
+                nurl = todo[next_to_submit]
+                futures[next_to_submit] = executor.submit(
+                    _download_file, nurl, dest_path_for(next_to_submit, nurl))
+                next_to_submit += 1
+
+        for _ in range(download_workers):
+            _submit_next()
 
         for i, url in enumerate(todo):
             dest_path = dest_path_for(i, url)
             print(f"[{dataset_name}] ({i+1}/{len(todo)}) {url}", flush=True)
-            if not futures[i].result():
+            ok = futures.pop(i).result()
+            _submit_next()  # a slot just freed up -- keep the window full
+            if not ok:
                 print(f"[{dataset_name}] Giving up on {url} for this run -- will retry next run.")
                 continue
 
@@ -786,7 +888,11 @@ def main():
                          help="Validation sample count (default: 2000)")
     parser.add_argument("--downscale-factor", type=int, default=SEG_DOWNSCALE_FACTOR)
     parser.add_argument("--jpeg-quality", type=int, default=SEG_JPEG_QUALITY)
-    parser.add_argument("--mask-area-threshold", type=float, default=SEG_MASK_AREA_THRESHOLD)
+    parser.add_argument("--mask-area-threshold", type=float, default=SEG_MASK_AREA_THRESHOLD,
+                         help="A mask is kept only if it covers more than this fraction "
+                              "of the frame -- no minimum-count floor, so an image ends "
+                              "up with however many masks actually clear the bar, "
+                              f"possibly zero (default: {SEG_MASK_AREA_THRESHOLD}).")
     parser.add_argument("--keep-raw-tars", action="store_true",
                          help="Keep downloaded tar files in data-dir/raw_tars instead "
                               "of deleting each one right after it's processed. SA-1B/"
@@ -804,12 +910,42 @@ def main():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu",
                          help="Device for the InstructBLIP captioning model (default: "
                               "cuda if available, else cpu -- cpu will be very slow).")
+    parser.add_argument("--caption-mode", choices=("all", "generate", "tokenize"), default="all",
+                         help="all: tokenize previous raw text, then generate (default). "
+                              "generate: only generate new raw text -- use for chunked jobs so "
+                              "nothing is tokenized before you've reviewed it. tokenize: only "
+                              "tokenize existing raw text (no model load).")
+    parser.add_argument("--max-masks-per-image", type=int, default=0,
+                         help="Caption only the largest K masks of each image (0 = all masks, the "
+                              "default). The loader only samples masks that have captions when any "
+                              "exist, so a cap trades caption cost for coverage.")
+    parser.add_argument("--checkpoint-every", type=int, default=0,
+                         help="Rewrite train/val atomically every N newly generated caption sets "
+                              "(0 = only at the end). Set this for jobs that may hit a walltime limit.")
     parser.add_argument("--status", action="store_true",
                          help="Report pool/train/val counts and caption progress, then exit.")
     parser.add_argument("--no-zip", action="store_true",
                          help="Skip compressing data-dir into a .zip after finishing.")
     parser.add_argument("--zip-only", action="store_true",
                          help="Just (re-)zip an already-built data-dir and exit.")
+    parser.add_argument("--shard-index", type=int, default=0,
+                         help="This machine's shard number (0-based) when splitting "
+                              "--sa1b-links-file/--sav-links-file across multiple "
+                              "machines. Each machine processes every shard-count-th "
+                              "link starting at shard-index -- e.g. with "
+                              "--shard-count 4, shard 0 processes links 0,4,8,...; "
+                              "shard 1 processes 1,5,9,... Always pair with a "
+                              "distinct --data-dir per machine (default: 0).")
+    parser.add_argument("--shard-count", type=int, default=1,
+                         help="Total number of machines splitting the links files "
+                              "between them (default: 1, i.e. no sharding).")
+    parser.add_argument("--pool-only", action="store_true",
+                         help="Download and build the pool, then stop -- skip "
+                              "rebuilding train/val and captioning. Useful when "
+                              "sharding downloads across multiple machines: each "
+                              "machine just builds its slice of the pool, and a "
+                              "single combined train/val split + captioning pass "
+                              "happens once, later, after merging all shards' pools.")
     args = parser.parse_args()
 
     if args.status:
@@ -822,11 +958,21 @@ def main():
         _print_transfer_instructions(zip_dataset(args.data_dir))
         return
 
+    if not (0 <= args.shard_index < args.shard_count):
+        parser.error(f"--shard-index must be in [0, --shard-count) -- got "
+                      f"--shard-index {args.shard_index} with --shard-count {args.shard_count}")
+
     os.makedirs(args.data_dir, exist_ok=True)
     pool_path = os.path.join(args.data_dir, "pool.jsonl.gz")
 
     sa1b_links = _read_links_file(args.sa1b_links_file)
     sav_links = _read_links_file(args.sav_links_file)
+
+    if args.shard_count > 1:
+        sa1b_links = sa1b_links[args.shard_index::args.shard_count]
+        sav_links = sav_links[args.shard_index::args.shard_count]
+        print(f"Shard {args.shard_index}/{args.shard_count}: this machine handles "
+              f"{len(sa1b_links)} SA-1B link(s) and {len(sav_links)} SA-V link(s).")
 
     if sa1b_links:
         _download_and_process_links(
@@ -843,9 +989,27 @@ def main():
             args.mask_area_threshold, args.keep_raw_tars, args.download_workers,
         )
 
-    if os.path.exists(pool_path):
+    if args.pool_only:
+        print(f"\n--pool-only: pool at {pool_path} updated, stopping before "
+              f"split/captioning.")
+        return
+
+    train_split_path = os.path.join(args.data_dir, "train.json.gz")
+    pool_exists = os.path.exists(pool_path)
+    split_exists = os.path.exists(train_split_path)
+
+    # Only (re)build the split from the pool when there's genuinely new pool data
+    # to fold in: no split yet, or the pool has grown since the split was last
+    # written. Rebuilding whenever the pool file merely exists would overwrite
+    # train.json.gz/val.json.gz -- and the human-reviewed caption text they carry
+    # -- with the pool's caption-less records on every captioning re-run, so the
+    # two-pass tokenize step could never complete. (Caption state lives only in
+    # the split files; if you add more tars in a later round, re-review is needed
+    # for records the reshuffle moves.)
+    if pool_exists and (not split_exists
+                        or os.path.getmtime(pool_path) > os.path.getmtime(train_split_path)):
         rebuild_split(args.data_dir, args.val_size)
-    elif not (os.path.exists(os.path.join(args.data_dir, "train.json.gz"))):
+    elif not pool_exists and not split_exists:
         print("No pool and no existing train/val split -- nothing to caption. "
               "Pass --sa1b-links-file and/or --sav-links-file.")
         return
@@ -855,7 +1019,9 @@ def main():
         for split_file in ("train.json.gz", "val.json.gz"):
             path = os.path.join(args.data_dir, split_file)
             print(f"Captioning {path}...")
-            process_captions_for_file(path, caption_generator_holder, args.device)
+            process_captions_for_file(path, caption_generator_holder, args.device,
+                                      mode=args.caption_mode, checkpoint_every=args.checkpoint_every,
+                                      max_masks_per_image=args.max_masks_per_image or None)
 
     print("\nDone.")
     if args.no_zip:

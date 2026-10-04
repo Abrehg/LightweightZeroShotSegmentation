@@ -6,7 +6,26 @@ from transformers import CLIPTokenizer
 
 MAXSEQLENGTH = 77
 
-tokenizer = CLIPTokenizer.from_pretrained("openai/clip-vit-base-patch32")
+# Cached under assets/ so every process (DDP rank, tune.py trial, etc.) loads
+# the tokenizer off local disk instead of hitting HuggingFace Hub on every
+# import -- avoids depending on the proxy/network being reachable at all once
+# this directory exists. train.sh/tune.sh's existing pre-download step already
+# imports this module serially before any DDP ranks start, so that single
+# invocation is the only writer in the normal flow; later imports (by DDP
+# ranks, or future runs) just find the directory and read from it.
+_CLIP_TOKENIZER_NAME = "openai/clip-vit-base-patch32"
+_CLIP_TOKENIZER_LOCAL_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "clip_tokenizer"
+)
+
+def _load_clip_tokenizer():
+    if os.path.isdir(_CLIP_TOKENIZER_LOCAL_DIR):
+        return CLIPTokenizer.from_pretrained(_CLIP_TOKENIZER_LOCAL_DIR)
+    tok = CLIPTokenizer.from_pretrained(_CLIP_TOKENIZER_NAME)
+    tok.save_pretrained(_CLIP_TOKENIZER_LOCAL_DIR)
+    return tok
+
+tokenizer = _load_clip_tokenizer()
 
 def CLIPTokenize(inputText):
     tokens = tokenizer(inputText, padding="max_length", truncation=True, max_length=MAXSEQLENGTH, return_tensors="pt")

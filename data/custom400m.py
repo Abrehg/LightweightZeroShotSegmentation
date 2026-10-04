@@ -4,10 +4,13 @@ import os
 import time
 import random
 import itertools
+import mmap
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from datasets import load_dataset
 from PIL import Image
+import numpy as np
 import requests
 import io
 import json
@@ -253,12 +256,27 @@ class LAIONDataset(Dataset):
         # a burst.
         self.download_workers = download_workers
 
+        # Packed mode: if data/build_laion_packed.py has produced <data_dir>/pack/,
+        # the "train" split is served straight off mmap'd binary shards -- one
+        # record decoded per __getitem__, no in-RAM record list. This is the only
+        # way the full ~40M-pair corpus fits. "val" always uses the eager path
+        # below (a 30-40k gzip file is <1 GB).
+        self._packed = False
+        if split == "train":
+            pack_dir = os.path.join(self.data_dir, "pack")
+            if os.path.exists(os.path.join(pack_dir, "manifest.json")):
+                self._init_packed(pack_dir, total_samples)
+                return
+
         target = val_size if split == "val" else total_samples
         # Only ever need `target` records; cap the read so a large pre-staged dump
         # (the assembled subset can hold millions) isn't fully loaded into RAM.
-        existing = read_jsonl_gz(self.local_path, limit=target) if os.path.exists(self.local_path) else []
-        if len(existing) >= target:
+        read_limit = target if target and target > 0 else None
+        existing = read_jsonl_gz(self.local_path, limit=read_limit) if os.path.exists(self.local_path) else []
+        if target and len(existing) >= target:
             self.records = existing[:target]
+        elif not target:
+            self.records = existing
         else:
             if not hf_token:
                 raise ValueError(
@@ -366,11 +384,78 @@ class LAIONDataset(Dataset):
         print(f"[LAION:{self.split}] Done: {len(records)} samples -> {self.local_path}")
         return records[:target]
 
+    # ------------------------------------------------------------------ packed mode
+    _PACK_LEN = struct.Struct("<I")
+
+    def _init_packed(self, pack_dir: str, total_samples):
+        with open(os.path.join(pack_dir, "manifest.json")) as f:
+            man = json.load(f)
+        self._packed = True
+        self.records = None
+        self._pack_dir = pack_dir
+        self._pack_shards = man["shards"]                      # [{name,bin,idx,count}]
+        self._pack_base = np.asarray(man["base"], dtype=np.int64)  # len S+1, cumulative
+        self._pack_tokens = int(man.get("tokens_per_record", 77))
+        total_avail = int(man["total"])
+        n = total_avail if not total_samples or total_samples <= 0 else min(int(total_samples), total_avail)
+        self._pack_n = n
+        perm_path = os.path.join(pack_dir, man.get("perm", "train.perm"))
+        self._pack_perm = (np.memmap(perm_path, dtype="<u8", mode="r")
+                           if os.path.exists(perm_path) else None)
+        # mmaps are opened lazily and re-opened after a fork (DataLoader workers) --
+        # sharing an mmap/fd across processes is unsafe.
+        self._pack_pid = None
+        self._pack_fh = [None] * len(self._pack_shards)   # keep file objs alive
+        self._pack_bin = [None] * len(self._pack_shards)
+        self._pack_idx = [None] * len(self._pack_shards)
+        print(f"[LAION:train] packed mode: {n:,}/{total_avail:,} records across "
+              f"{len(self._pack_shards)} shards at {pack_dir}", flush=True)
+
+    def _pack_reset_if_forked(self):
+        if self._pack_pid != os.getpid():
+            self._pack_pid = os.getpid()
+            self._pack_fh = [None] * len(self._pack_shards)
+            self._pack_bin = [None] * len(self._pack_shards)
+            self._pack_idx = [None] * len(self._pack_shards)
+
+    def _pack_shard_handles(self, s: int):
+        self._pack_reset_if_forked()
+        if self._pack_bin[s] is None:
+            sh = self._pack_shards[s]
+            fb = open(os.path.join(self._pack_dir, sh["bin"]), "rb")
+            mm = mmap.mmap(fb.fileno(), 0, access=mmap.ACCESS_READ)
+            try:
+                mm.madvise(mmap.MADV_RANDOM)
+            except (AttributeError, OSError):
+                pass
+            self._pack_fh[s] = fb
+            self._pack_bin[s] = mm
+            self._pack_idx[s] = np.memmap(os.path.join(self._pack_dir, sh["idx"]),
+                                          dtype="<u8", mode="r")
+        return self._pack_bin[s], self._pack_idx[s]
+
+    def _pack_getitem(self, idx: int):
+        phys = int(self._pack_perm[idx]) if self._pack_perm is not None else idx
+        s = int(np.searchsorted(self._pack_base, phys, side="right") - 1)
+        local = phys - int(self._pack_base[s])
+        mm, off = self._pack_shard_handles(s)
+        a = int(off[local]); b = int(off[local + 1])
+        raw = mm[a:b]
+        jlen = self._PACK_LEN.unpack_from(raw, 0)[0]
+        img = Image.open(io.BytesIO(raw[4:4 + jlen])).convert("RGB")
+        img_tensor = transforms.PILToTensor()(img)
+        tokens = torch.from_numpy(
+            np.frombuffer(raw[4 + jlen:], dtype="<u2").astype(np.int64))
+        return img_tensor, tokens
+
     def __len__(self):
-        return len(self.records)
+        return self._pack_n if self._packed else len(self.records)
 
     def __getitem__(self, idx):
-        img, tokens = decode_record(self.records[idx])
+        if self._packed:
+            img, tokens = self._pack_getitem(idx)
+        else:
+            img, tokens = decode_record(self.records[idx])
         img = _CLIP_NORMALIZE(img.float().div(255.0))
         return img, tokens
 

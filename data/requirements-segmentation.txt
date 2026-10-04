@@ -1,24 +1,28 @@
 # requirements-segmentation.txt
 #
 # Dependencies for populate_segmentation_dataset.py specifically. Kept separate
-# from the main project's requirements.txt (and from requirements-laion.txt) on
-# purpose: this script is meant to be copied to and run on a different machine
-# entirely on its own, without the rest of this repo.
+# from requirements-laion.txt since the two standalone scripts don't need to
+# share an environment -- install whichever file matches the script you're
+# actually running on a given VM.
 #
 # Requires Python 3.9+ (matching the rest of this project, which targets 3.9.18).
 #
-# A GPU is strongly recommended for the captioning step (InstructBLIP-flan-t5-xl
-# is a multi-billion-parameter model) -- install a CUDA build of torch if you have
-# an NVIDIA GPU available; see https://pytorch.org/get-started/locally/. --skip-
-# captions builds the raw dataset without needing a GPU at all.
+# GPU for the captioning step: install a CUDA build of torch/torchvision that
+# matches your VM's driver FIRST (https://pytorch.org/get-started/locally/), then
+# run the pip install below -- it will leave the already-satisfied torch alone.
+# The Phase A (download/pool) workers need no GPU; use --skip-captions there.
 #
 # Install with:
 #   pip install -r requirements-segmentation.txt
+#
+# Versions are pinned for reproducibility. transformers >=4.46 is the floor for
+# InstructBLIP with attn_implementation="sdpa" and the dtype= from_pretrained
+# kwarg (both used by CaptionGenerator); pycocotools >=2.0.7 for the NumPy 2 ABI.
 
-torch
-torchvision
-transformers
-requests
-pillow
-numpy
-pycocotools
+torch>=2.2,<3
+torchvision>=0.17,<1
+numpy>=1.24,<3
+requests>=2.28,<3
+pillow>=10,<12
+pycocotools>=2.0.7
+transformers>=4.46,<5

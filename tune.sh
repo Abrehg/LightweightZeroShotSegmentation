@@ -2,62 +2,91 @@
 #SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 #SBATCH --job-name=sam_clip_tuning
-#SBATCH --output=slurm-%j.out
-#SBATCH --error=slurm-%j.err
+#SBATCH --output=tune-slurm-%j.out
+#SBATCH --error=tune-slurm-%j.err
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:1
 #SBATCH --time=48:00:00
 #SBATCH --qos=dcs-48hr
 
 # ============================================================
-# Sequential Tuning Workflow
+# Sequential Tuning Workflow (tune.py) -- single GPU, no DDP.
 # ============================================================
 # Each phase depends on trained weights from previous phases.
 # Run them in order, updating PHASE and structural args each time:
 #
-#   1) PHASE="clip"    — no weights needed, tunes from scratch
-#      → train CLIP with best hyperparams, save to WEIGHTS_DIR
+#   1) PHASE="clip"    — no weights needed, tunes from scratch, reads LAION
+#      straight from the packed dataset (data/build_laion_packed.py) at
+#      LAION_LOCAL_DEFAULT_DIR -- no download, no --token needed.
+#      -> best trial's weights land in $WEIGHTS_DIR/tune/clip/trial_NN_loss_X;
+#         also usable directly if you've already trained CLIP via train.py
+#         (WEIGHTS_DIR defaults to that same "weights" dir).
 #
-#   2) PHASE="prior"   — needs trained text encoder from step 1
-#      → set TXT_ENC_LAYERS to best num_layers from step 1
-#      → train Prior with best hyperparams, save to WEIGHTS_DIR
+#   2) PHASE="prior"   — needs trained text encoder from step 1.
+#      -> set TXT_ENC_LAYERS to best num_text_layers from step 1
 #
-#   3) PHASE="decoder"  — needs trained text encoder + prior
-#      → set TXT_ENC_LAYERS and PRIOR_LAYERS from steps 1-2
-#      → train SAM decoder for 3 epochs, save to WEIGHTS_DIR
+#   3) PHASE="decoder"  — needs trained text encoder + prior. NOT runnable yet:
+#      needs SA-1B/SA-V data under SA1B_RAW_DIR/SAV_RAW_DIR (see
+#      data/segmentation.py) or a cached dump under SEG_LOCAL_DIR, same
+#      prerequisite as train.py's ENABLE_SEGMENTATION phases -- that data
+#      hasn't been generated on this cluster yet.
+#      -> set TXT_ENC_LAYERS, IMG_ENC_LAYERS, PRIOR_LAYERS from steps 1-2
 #
-#   4) PHASE="student"  — needs full trained teacher pipeline
-#      → set all structural params from steps 1-3
-#      → teacher warms up for TEACHER_WARMUP_EPOCHS, then student tunes
+#   4) PHASE="student"  — needs full trained teacher pipeline. Also blocked on
+#      the same missing segmentation data as phase 3. Note:
+#      TEACHER_WARMUP_EPOCHS is accepted but not currently wired into
+#      objective_student (co-distills from the start, no separate warmup) --
+#      see tune.py's argparse comment.
+#      -> set every structural param from steps 1-3
 # ============================================================
 
 # --- User-configurable ---
-PROJECT_DIR="/gpfs/u/home/ZSIS/ZSISsrtk/barn/research"
+PROJECT_DIR="/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research"
 PYTHON_SCRIPT_NAME="tune.py"
 VENV_NAME="visEnv"
-HF_TOKEN="_"
-N_TRIALS=100
+HF_TOKEN=""   # optional -- only used as a download fallback if the packed
+              # LAION dataset isn't at LAION_LOCAL_DEFAULT_DIR yet
 
 # Current phase to tune (change per run)
-PHASE="decoder"
+PHASE="clip"
+N_TRIALS=30
 
-# Path to trained weights from previous phases
-WEIGHTS_DIR="$PROJECT_DIR/models/trained"
+# Per-trial training depth (env-read by tune.py, not CLI flags -- see there).
+# Defaults there (2500 samples, 1 epoch) gave every "clip" trial only ~15-62
+# gradient steps -- not enough for randomly-initialized encoders to show any
+# real signal (clip_sim_margin came back ~0 for every trial regardless of
+# hyperparameters, so Optuna was just ranking trials by their batch size's
+# ln(N) loss baseline). These are raised here for a real sweep; the tradeoff is
+# wall-clock -- N_TRIALS samples the hyperparameter space wider, these sample
+# the loss curve deep enough per trial to actually tell trials apart. Tune to
+# your time budget.
+TUNE_TOTAL_SAMPLES=20000
+TUNE_EPOCHS=2
+TUNE_VAL_RATIO=0.2
+
+# Path to trained weights from previous phases (also where this phase's own
+# best trial gets saved, under weights/tune/<phase>/). Defaults to the same
+# directory train.py's HYPERPARAMS["CHECKPOINT_DIR"] writes to, so a phase-2+
+# run here picks up an actual train.py checkpoint with no manual copying.
+WEIGHTS_DIR="$PROJECT_DIR/weights"
 
 # Structural params from previous tuning results (must match saved weights).
-# Update these after each phase completes with the best trial values.
-TXT_ENC_LAYERS=6
-IMG_ENC_LAYERS=10
-PRIOR_LAYERS=9
-SAM_ENC_LAYERS=2
-SAM_DEC_LAYERS=2
+# Update these after each phase completes with the best trial's values.
+# TXT_ENC_LAYERS/IMG_ENC_LAYERS below are from the completed "clip" sweep's best
+# trial (also now train.py's CLIP_TEXT_LAYERS/CLIP_IMAGE_LAYERS default).
+TXT_ENC_LAYERS=19
+IMG_ENC_LAYERS=5
+PRIOR_LAYERS=12
+SAM_ENC_LAYERS=1
+SAM_DEC_LAYERS=4
 SAM_MEMORY=10
 TEACHER_WARMUP_EPOCHS=3
 
 # --- Sanity Checks ---
-if [ -z "$HF_TOKEN" ] || [ "$HF_TOKEN" = "_" ]; then
-    echo "Error: Set HF_TOKEN to your actual HuggingFace token."
-    exit 1
+if [ -z "$HF_TOKEN" ]; then
+    echo "Note: HF_TOKEN not set -- fine as long as the packed LAION dataset"
+    echo "  already exists at LAION_LOCAL_DEFAULT_DIR (data/build_laion_packed.py)."
+    echo "  --token is omitted below; it's only needed as a download fallback."
 fi
 
 if [ ! -d "$PROJECT_DIR" ]; then
@@ -74,10 +103,10 @@ fi
 # Auto-create weights dir and warn if empty (tuning will use random init as fallback)
 if [ "$PHASE" != "clip" ]; then
     mkdir -p "$WEIGHTS_DIR"
-    if [ -z "$(ls -A $WEIGHTS_DIR 2>/dev/null)" ]; then
+    if [ -z "$(ls -A "$WEIGHTS_DIR" 2>/dev/null)" ]; then
         echo "WARNING: WEIGHTS_DIR '$WEIGHTS_DIR' is empty."
         echo "  Phase '$PHASE' will use random initialization for upstream components."
-        echo "  Results are approximate — retune after training for best accuracy."
+        echo "  Results are approximate — retune (or run train.py first) for best accuracy."
     fi
 fi
 
@@ -94,83 +123,51 @@ export HTTPS_PROXY=http://proxy:8888
 ENV_BIN="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin"
 export PATH="$ENV_BIN:$PATH"
 
-export SAM_CACHE_DIR=/gpfs/u/barn/ZSIS/ZSISsrtk/.cache/sam_data
-mkdir -p "$SAM_CACHE_DIR"
+export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128
+
+# Per-trial depth knobs -- tune.py reads these via os.environ.get, not argparse.
+export TUNE_TOTAL_SAMPLES TUNE_EPOCHS TUNE_VAL_RATIO
 
 echo "Python executable: $(which python)"
 echo "CUDA devices: $CUDA_VISIBLE_DEVICES"
 
 cd "$PROJECT_DIR"
 
-# --- Pre-download HuggingFace assets ---
+# --- Pre-download HuggingFace assets (fail fast/clearly before the trial loop
+# if HF Hub access is broken, rather than mid-trial) ---
 echo "Pre-downloading HuggingFace cache..."
 python -c "
-import os, socket, requests
-os.environ['HF_HUB_HTTP_TIMEOUT'] = '3600'
-socket.setdefaulttimeout(3600)
- 
-import datasets
-datasets.config.DOWNLOAD_DEFAULT_TIMEOUT = 3600
-datasets.config.MAX_RETRIES = 10
- 
-_original_request = requests.Session.request
-def _patched_request(self, method, url, **kwargs):
-    kwargs['timeout'] = 3600
-    return _original_request(self, method, url, **kwargs)
-requests.Session.request = _patched_request
- 
-_original_send = requests.Session.send
-def _patched_send(self, request, **kwargs):
-    kwargs['timeout'] = 3600
-    return _original_send(self, request, **kwargs)
-requests.Session.send = _patched_send
- 
-from models.clip_model import create_text_encoder, create_image_encoder
-from models.prior_model import TeacherCLIP
-from transformers import InstructBlipProcessor
-from datasets import load_dataset
-import warnings
+import os, socket, warnings
+os.environ['HF_HUB_HTTP_TIMEOUT'] = '300'
+socket.setdefaulttimeout(300)
 warnings.filterwarnings('ignore')
- 
-print('1/3: Downloading CLIP Base models...')
+
+from models.clip_model import create_text_encoder, create_image_encoder
+
+print('Downloading CLIP Base models...')
 create_text_encoder()
 create_image_encoder()
- 
-print('2/3: Downloading InstructBlip Processor...')
-try:
-    InstructBlipProcessor.from_pretrained('Salesforce/instructblip-flan-t5-xl')
-except Exception:
-    pass
- 
-print('3/3: Downloading LAION streaming builder...')
-try:
-    load_dataset('laion/relaion400m', split='train', streaming=True, token='$HF_TOKEN')
-    print('LAION pre-download successful!')
-except Exception as e:
-    print(f'LAION pre-download failed: {e}')
+
+print('Pre-download complete.')
 "
 
 # --- Build the command with phase-appropriate args ---
-echo "Starting Optuna hyperparameter sweep: phase=$PHASE, trials=$N_TRIALS"
+echo "Starting Optuna hyperparameter sweep: phase=$PHASE, trials=$N_TRIALS, " \
+     "samples=$TUNE_TOTAL_SAMPLES, epochs=$TUNE_EPOCHS"
 
-export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128
+CMD="python $PYTHON_SCRIPT_PATH --phase $PHASE --trials $N_TRIALS --weights_dir $WEIGHTS_DIR"
 
-CMD="python $PYTHON_SCRIPT_PATH \
-    --token $HF_TOKEN \
-    --phase $PHASE \
-    --trials $N_TRIALS"
+if [ -n "$HF_TOKEN" ]; then
+    CMD="$CMD --token $HF_TOKEN"
+fi
 
-# Add weight-loading args for phases that depend on previous phases
+# Add weight-loading/structural args for phases that depend on previous phases
 if [ "$PHASE" != "clip" ]; then
-    CMD="$CMD \
-    --weights_dir $WEIGHTS_DIR \
-    --txt_enc_layers $TXT_ENC_LAYERS \
-    --img_enc_layers $IMG_ENC_LAYERS"
+    CMD="$CMD --txt_enc_layers $TXT_ENC_LAYERS --img_enc_layers $IMG_ENC_LAYERS"
 fi
 
 if [ "$PHASE" = "decoder" ] || [ "$PHASE" = "student" ]; then
-    CMD="$CMD \
-    --prior_layers $PRIOR_LAYERS"
+    CMD="$CMD --prior_layers $PRIOR_LAYERS"
 fi
 
 if [ "$PHASE" = "student" ]; then

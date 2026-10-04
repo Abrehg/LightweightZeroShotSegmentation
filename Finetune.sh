@@ -2,8 +2,8 @@
 #SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 #SBATCH --job-name=sam_finetune_referring
-#SBATCH --output=slurm-%j.out
-#SBATCH --error=slurm-%j.err
+#SBATCH --output=finetune-slurm-%j.out
+#SBATCH --error=finetune-slurm-%j.err
 #SBATCH --nodes=10
 #SBATCH --gres=gpu:4
 #SBATCH --time=48:00:00

@@ -18,3 +18,4 @@ transformers
 datasets
 requests
 pillow
+langdetect

@@ -1,0 +1,40 @@
+# requirements-segmentation.txt
+#
+# Dependencies of the segmentation data pipeline (data/caption_segmentation.py and
+# friends) on a GPU machine. The cluster's training environment is described in the
+# README; do NOT pip-upgrade torch there.
+#
+# Requires Python 3.9+ (matching the rest of this project, which targets 3.9.18).
+#
+# AiMOS is linux-ppc64le with IBM's rocketce PyTorch 2.0.1: do NOT pip-upgrade torch there. Only transformers (4.46.x),
+# tokenizers (0.20.x) and accelerate need to change; do that in a clone of visEnv with conda, as described in CHANGES.md 7g,
+# and check the result with: python data/check_env.py --need blip
+#
+# GPU for the captioning step: install a CUDA build of torch/torchvision that
+# matches your VM's driver FIRST (https://pytorch.org/get-started/locally/), then
+# run the pip install below -- it will leave the already-satisfied torch alone.
+# The Phase A (download/pool) workers need no GPU; use --skip-captions there.
+#
+# Install with:
+#   pip install -r requirements-segmentation.txt
+#
+# Versions are pinned for reproducibility. transformers >=4.46 is the floor for
+# InstructBLIP with attn_implementation="sdpa" and the dtype= from_pretrained
+# kwarg (both used by CaptionGenerator); pycocotools >=2.0.7 for the NumPy 2 ABI.
+
+torch>=2.2,<3
+torchvision>=0.17,<1
+numpy>=1.24,<3
+requests>=2.28,<3
+pillow>=10,<12
+pycocotools>=2.0.7
+transformers>=4.46,<5
+
+# Added for the offline captioning pipeline (data/fetch_blip.py, data/caption_segmentation.py).
+# accelerate is required by low_cpu_mem_usage=True (loading the 16 GB model without a 2x memory spike);
+# sentencepiece is the T5 tokenizer backend; huggingface_hub does the one-time download. The captioner reads
+# JSON with its own streaming reader, so ijson is NOT needed.
+accelerate>=0.26,<1.10    # 1.10.0 imports torch.distributed.device_mesh (torch 2.2+), which torch 2.0.1 lacks; 1.9.0 is on conda-forge for Python 3.9
+sentencepiece>=0.1.99
+protobuf>=4
+huggingface_hub>=0.23

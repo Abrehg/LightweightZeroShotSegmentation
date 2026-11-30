@@ -1,12 +1,23 @@
-Python 3.9.18
+# Python packages imported by the code in this repository (see README for the environments actually used).
+#
+# On the AiMOS cluster (ppc64le) PyTorch and torchvision come from IBM's rocketce conda channel (2.0.1 / 0.15.2 in segEnv and visEnv, 2.1.2 / 0.16.2 in sam3Env):
+# do NOT pip-install torch there. On a laptop or an x86 GPU machine install a CUDA build of torch from https://pytorch.org first, then:
+#   pip install -r requirements.txt
+#
+# Training, models, the data loader
 torch
-wandb
-transformers
-numpy
-opencv
-matplotlib
-pillow
-pycocotools
-datasets
 torchvision
-scikit-image
+numpy
+pillow
+wandb
+datasets
+requests
+pycocotools
+optuna                # tune.py only
+# The captioning and judging pipeline (data/), on a GPU machine
+transformers>=4.46    # InstructBLIP captioner, Qwen2.5 judge, Qwen2-VL recaptioner
+huggingface_hub
+safetensors
+peft
+packaging
+# SAM 3 (data/sam3_*.py) has its own environment: see data/sam3_env.sh

@@ -4,13 +4,13 @@ import torch.nn.functional as F
 import os
 
 # Prior model factory
-def create_prior(num_layers=2):
-    return Prior(num_layers=num_layers)
+def create_prior(num_layers=2, dropout=0.1):
+    return Prior(num_layers=num_layers, dropout=dropout)
 
 # Input encoding shape: (1, seq_len, 768) (max seq_len is 77)
 # Output shape: (1, 196, 768)
 class Prior(nn.Module):
-    def __init__(self, text_dim=768, vision_dim=768, num_patches=196, num_layers=12):
+    def __init__(self, text_dim=768, vision_dim=768, num_patches=196, num_layers=12, dropout=0.1):
         super().__init__()
         self.num_patches = num_patches
         self.vision_dim = vision_dim
@@ -23,6 +23,7 @@ class Prior(nn.Module):
             d_model=vision_dim,
             nhead=8,
             dim_feedforward=4*vision_dim,
+            dropout=dropout,   # 0.1 is nn.TransformerDecoderLayer's own default, so existing behaviour is unchanged
             batch_first=True,
             norm_first=True 
         )
@@ -46,7 +47,7 @@ class Prior(nn.Module):
         return output
     
     def load_weights(self, filename):
-        state_dict = torch.load(filename)
+        state_dict = torch.load(filename, map_location="cpu")
         self.load_state_dict(state_dict)
 
     def store_weights(self, path, filename):

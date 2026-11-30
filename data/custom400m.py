@@ -256,7 +256,7 @@ class LAIONDataset(Dataset):
         # a burst.
         self.download_workers = download_workers
 
-        # Packed mode: if data/build_laion_packed.py has produced <data_dir>/pack/,
+        # Packed mode: if the (retired) LAION packer has produced <data_dir>/pack/,
         # the "train" split is served straight off mmap'd binary shards -- one
         # record decoded per __getitem__, no in-RAM record list. This is the only
         # way the full ~40M-pair corpus fits. "val" always uses the eager path
@@ -408,8 +408,9 @@ class LAIONDataset(Dataset):
         self._pack_fh = [None] * len(self._pack_shards)   # keep file objs alive
         self._pack_bin = [None] * len(self._pack_shards)
         self._pack_idx = [None] * len(self._pack_shards)
-        print(f"[LAION:train] packed mode: {n:,}/{total_avail:,} records across "
-              f"{len(self._pack_shards)} shards at {pack_dir}", flush=True)
+        if os.environ.get("RANK", "0") == "0":
+            print(f"[LAION:train] packed mode: {n:,}/{total_avail:,} records across "
+                  f"{len(self._pack_shards)} shards at {pack_dir}", flush=True)
 
     def _pack_reset_if_forked(self):
         if self._pack_pid != os.getpid():

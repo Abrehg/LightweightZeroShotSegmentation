@@ -81,7 +81,7 @@ class TextEncoder(nn.Module):
         return self.transformer(x)
     
     def load_weights(self, filename):
-        state_dict = torch.load(filename)
+        state_dict = torch.load(filename, map_location="cpu")
         self.load_state_dict(state_dict)
 
     def store_weights(self, path, filename):
@@ -136,7 +136,7 @@ class ImageEncoder(nn.Module):
         return spatial_grid, global_vec
  
     def load_weights(self, filename):
-        state_dict = torch.load(filename)
+        state_dict = torch.load(filename, map_location="cpu")
         self.load_state_dict(state_dict)
  
     def store_weights(self, path, filename):
@@ -170,7 +170,7 @@ class CLIPWrapper(nn.Module):
         self.image_encoder.load_weights(img_filename)
         self.text_encoder.load_weights(txt_filename)
         if wrapper_filename:
-            state_dict = torch.load(wrapper_filename)
+            state_dict = torch.load(wrapper_filename, map_location="cpu")
             wrapper_keys = {k: v for k, v in state_dict.items() 
                             if not k.startswith('text_encoder.') 
                             and not k.startswith('image_encoder.')}

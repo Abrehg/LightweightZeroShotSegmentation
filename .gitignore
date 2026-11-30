@@ -1,10 +1,35 @@
-.DS_Store
+# ---- credentials: never commit. Put real keys in .secrets.env (copy .secrets.env.example) ----
+.secrets.env
+*.env
+
+# ---- Python, editors, macOS ----
 __pycache__/
-models/.DS_Store
-models/__pycache__/
-data/.DS_Store
-data/__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.DS_Store
+._*
+core.*
+
+# ---- local run data: large, regenerable or private to the cluster account ----
+# trained CLIP / Prior weights (about 5 GB; the README says how they are produced)
+weights/
+# SLURM logs, one folder per job name; the folder itself is kept
+logs/*
+!logs/.gitkeep
+*-slurm-*.out
+*-slurm-*.err
+# Weights & Biases local run folders
 wandb/
-core.694889
-._train.py
-data/._custom400m.py
+# result JSONs of the probes and evaluations (run-specific)
+diagnostics/
+benchmarks/
+# caption review pages and labels (thousands of images)
+review/
+review_v2/
+review_v3/
+
+# ---- local copies of fetched models (tens of GB; fetched by data/fetch_*.py) ----
+assets/instructblip-flan-t5-xl/
+assets/judge-*/
+assets/qwen2-vl-7b/

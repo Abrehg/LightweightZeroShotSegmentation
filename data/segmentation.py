@@ -15,6 +15,7 @@ import torchvision.transforms.functional as TF
 from pycocotools import mask as coco_mask
 from models.clip_model import CLIPTokenize
 from .custom400m import write_json_gz, read_json_gz
+from .segmentation_pack import PackedRecords, pack_exists
 
 # ============================================================================
 # SA-1B + SA-V segmentation dataset
@@ -40,6 +41,12 @@ from .custom400m import write_json_gz, read_json_gz
 SEG_DOWNSCALE_FACTOR = 4
 SEG_JPEG_QUALITY = 85
 SEG_MASK_AREA_THRESHOLD = 0.05
+# A video sample is every kept frame of the video, from a handful to about 150. Training runs a forward and backward per frame for four models,
+# so one long video would cost as much as 150 images. A sample is therefore a clip of at most this many consecutive frames, taken around the
+# chosen object (random position when training, fixed for validation). 0 = every frame.
+SEG_MAX_FRAMES = int(os.environ.get("SEG_MAX_FRAMES", 16))
+# How many neighbouring records to try when one cannot be decoded, before giving up. One bad record in millions should cost one sample, not the job.
+SEG_BAD_RECORD_RETRIES = 5
 
 SA1B_RAW_DIR = os.environ.get("SA1B_RAW_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/sa1b_raw")
 SAV_RAW_DIR = os.environ.get("SAV_RAW_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/sav_raw")
@@ -61,7 +68,7 @@ def SAM_adaptive_collate_with_sam3(batch):
     """Same as SAM_adaptive_collate but for a SegmentationDataset constructed with
     with_sam3_gt=True, whose __getitem__ returns a 4th element: the SAM 3 ground-
     truth mask tensor for whichever caption was picked that access, or None if
-    generate_sam3_ground_truth.py hasn't produced one for it (yet, or ever -- no
+    data/sam3_labels.py hasn't produced one for it (yet, or ever -- no
     confident match). Only used by training stages that are meant to see SAM 3
     ground truth (e.g. the SAM3-distilled student in train_student) -- never use
     this for teacher-only training (train_SAM_decoder), which must not see it at
@@ -72,6 +79,17 @@ def SAM_adaptive_collate_with_sam3(batch):
         for img in images
     ]
     return list(images), list(masks), list(texts), list(sam3_masks)
+
+
+def SAM_adaptive_collate_with_sam3_flag(batch):
+    """Like SAM_adaptive_collate_with_sam3 for a SegmentationDataset built with with_distill_flag=True: a 5th element, one bool per sample, True for a DISTILLATION-ONLY record (its caption
+    is the first captioner's rejected one and its mask is not to be trained on; the student learns from the teacher's mask alone: CHANGES.md 7zzn)."""
+    images, masks, texts, sam3_masks, flags = zip(*batch)
+    images = [
+        img.float().div(255.0) if img.dtype == torch.uint8 else img
+        for img in images
+    ]
+    return list(images), list(masks), list(texts), list(sam3_masks), list(flags)
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +150,7 @@ def decode_seg_mask(b64str: str) -> torch.Tensor:
 
 def decode_sam3_mask_entry(entry):
     """entry is None or {"mask": <b64 PNG>, "iou": <float>} (see
-    data/generate_sam3_ground_truth.py) -> None or uint8 HxW tensor."""
+    data/sam3_labels.py) -> None or uint8 HxW tensor."""
     if entry is None:
         return None
     return decode_seg_mask(entry["mask"])
@@ -208,7 +226,7 @@ def _process_sa1b_tar(tar_path, downscale_factor, jpeg_quality, min_area_fractio
                     "masks": [_encode_mask_b64(_downscale_mask(m, downscale_factor)) for _, m in kept],
                     "captions": [None] * len(kept),
                     # Parallel to "captions": sam3_masks[i] is None until
-                    # data/generate_sam3_ground_truth.py fills it in, then becomes a
+                    # data/sam3_labels.py fills it in, then becomes a
                     # per-persona list (one slot per caption in captions[i]) of either
                     # None (no confident SAM 3 match) or {"mask": b64 PNG, "iou": float}.
                     "sam3_masks": [None] * len(kept),
@@ -383,8 +401,10 @@ class SegmentationDataset(Dataset):
     Each access randomly picks one of the sample's available (mask/object, caption)
     pairs, preferring ones that already have tokenized captions.
 
+    with_distill_flag=True (the student phase, with with_sam3_gt=True) adds a last element: True for a record of the distillation-only pack (SAM_adaptive_collate_with_sam3_flag).
+
     with_sam3_gt=True adds a 4th return element: the SAM 3 ground-truth mask
-    tensor for whichever caption got picked (or None if generate_sam3_ground_truth.py
+    tensor for whichever caption got picked (or None if data/sam3_labels.py
     hasn't produced one for it), for the SAM3-distilled student's loss. Use
     SAM_adaptive_collate_with_sam3 instead of SAM_adaptive_collate when this is on.
     Leave this False (the default) for teacher-only training -- that stage must not
@@ -408,9 +428,13 @@ class SegmentationDataset(Dataset):
         seed: int = 42,
         with_sam3_gt: bool = False,
         preloaded_records=None,
+        with_distill_flag: bool = False,
     ):
         if split not in ("train", "val"):
             raise ValueError(f"Unknown split: {split}")
+        if with_distill_flag and not with_sam3_gt:
+            raise ValueError("with_distill_flag is for the student phase and goes with with_sam3_gt=True (its collate function is SAM_adaptive_collate_with_sam3_flag)")
+        self.with_distill_flag = with_distill_flag
         self.split = split
         self.data_dir = data_dir
         self.sa1b_raw_dir = sa1b_raw_dir
@@ -424,6 +448,10 @@ class SegmentationDataset(Dataset):
 
         if preloaded_records is not None:
             self.records = preloaded_records
+        elif pack_exists(self.data_dir, split):
+            # Disk-backed: records are read on demand through a memory map, so the split is never held in RAM
+            # (data/finalize_segmentation.py builds pack/). Preferred over the JSON array whenever both exist.
+            self.records = PackedRecords(self.data_dir, split)
         elif os.path.exists(self.local_path) and os.path.getsize(self.local_path) > 0:
             self.records = read_json_gz(self.local_path)
         else:
@@ -447,8 +475,9 @@ class SegmentationDataset(Dataset):
         combined = sa1b_samples + sav_samples
         if not combined:
             raise RuntimeError(
-                f"No SA-1B or SA-V samples found under {self.sa1b_raw_dir} / "
-                f"{self.sav_raw_dir}. Transfer tar/tar.gz files there first."
+                f"No segmentation dataset found: no pack/{self.split}.bin or {self.split}.json.gz under {self.data_dir}, and no tar files under "
+                f"{self.sa1b_raw_dir} / {self.sav_raw_dir}. The dataset is built by data/finalize_segmentation.sh (caption, judge, tokenize, "
+                f"finalize); see CHANGES.md."
             )
 
         rng = random.Random(self.seed)
@@ -472,7 +501,10 @@ class SegmentationDataset(Dataset):
         slot, since SAM 3 ground truth is generated per persona caption, same
         indexing as captions_entry itself."""
         if captions_entry is not None and is_caption_tokenized(captions_entry):
-            persona = random.randint(0, 3)
+            # Draw from however many captions this entry actually has. It used to be a hard-coded
+            # randint(0, 3), which raises IndexError on 3 of 4 draws for a dataset captioned with a
+            # single persona (NUM_PERSONAS = 1 in the packaged captioning script).
+            persona = random.randint(0, len(captions_entry) - 1)
             return torch.tensor(captions_entry[persona], dtype=torch.long).unsqueeze(0), persona
         return CLIPTokenize("object"), None
 
@@ -501,6 +533,17 @@ class SegmentationDataset(Dataset):
         sam3_mask = self._sam3_mask_for(sam3_masks[i] if sam3_masks else None, persona)
         return img_tensor, mask_tensor, tokens, sam3_mask
 
+    def _clip_frames(self, frames, object_id):
+        """At most SEG_MAX_FRAMES consecutive frames of the video, centred (randomly, when training) on a frame where the object has a mask, so
+        the clip is never all background. Returns the frames unchanged when they already fit."""
+        cap = SEG_MAX_FRAMES
+        if cap <= 0 or len(frames) <= cap:
+            return frames
+        present = [i for i, f in enumerate(frames) if any(m["object_id"] == object_id for m in f["masks"])] or [0]
+        centre = random.choice(present) if self.split == "train" else present[0]
+        start = min(max(0, centre - cap // 2), len(frames) - cap)
+        return frames[start:start + cap]
+
     def _get_video_item(self, rec):
         objects = rec["objects"]
         tokenized = [o for o in objects if is_caption_tokenized(o["captions"])]
@@ -508,7 +551,7 @@ class SegmentationDataset(Dataset):
         object_id = obj["object_id"]
 
         frame_imgs, frame_masks = [], []
-        for frame in rec["frames"]:
+        for frame in self._clip_frames(rec["frames"], object_id):
             img = decode_seg_image(frame["image"])
             frame_imgs.append(img)
             mask_b64 = next((m["mask"] for m in frame["masks"] if m["object_id"] == object_id), None)
@@ -530,8 +573,22 @@ class SegmentationDataset(Dataset):
         return len(self.records)
 
     def __getitem__(self, idx):
-        rec = self.records[idx]
-        return self._get_image_item(rec) if rec["type"] == "image" else self._get_video_item(rec)
+        # A record that cannot be read or decoded (a damaged blob, a truncated image) is replaced by the next one; the shuffle makes that an
+        # unbiased substitute. Without this, one bad record among millions stops the whole 30-GPU job, and because the sampler is deterministic
+        # the resumed job reaches the same record and stops again.
+        last_error = None
+        for attempt in range(SEG_BAD_RECORD_RETRIES):
+            j = (idx + attempt) % len(self.records)
+            try:
+                rec = self.records[j]
+                item = self._get_image_item(rec) if rec["type"] == "image" else self._get_video_item(rec)
+                if self.with_distill_flag:                    # a record written by finalize_segmentation.py --rejected-originals carries distill_only: true
+                    item = item + (bool(rec.get("distill_only", False)),)
+                return item
+            except Exception as e:      # noqa: BLE001 -- anything: zlib.error, JSONDecodeError, PIL.UnidentifiedImageError, KeyError ...
+                last_error = e
+                print(f"[SegmentationDataset] record {j} unusable ({type(e).__name__}: {e}); trying the next one", flush=True)
+        raise RuntimeError(f"{SEG_BAD_RECORD_RETRIES} records in a row starting at {idx} were unusable; last error: {last_error!r}")
 
 
 def get_segmentation_dataset(split: str = "train", **kwargs) -> SegmentationDataset:

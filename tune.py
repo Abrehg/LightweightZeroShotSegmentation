@@ -103,6 +103,9 @@ device = 'cuda' if torch.cuda.is_available() else 'cpu'
 # the hyperparameter space wider, more steps/trial samples the loss curve deep
 # enough to tell trials apart at all).
 TUNE_EPOCHS = int(os.environ.get("TUNE_EPOCHS", 1))
+# Same gradient-clip bound train.py applies every step (env GRAD_CLIP_NORM), so a tuned
+# learning rate is tuned under the clipping it will actually be trained with.
+GRAD_CLIP_NORM = float(os.environ.get("GRAD_CLIP_NORM", 1.0))
 TUNE_TOTAL_SAMPLES = int(os.environ.get("TUNE_TOTAL_SAMPLES", 2500))
 MAX_TUNE_FRAMES = int(os.environ.get("MAX_TUNE_FRAMES", 8))
 TUNE_VAL_RATIO = float(os.environ.get("TUNE_VAL_RATIO", 0.2))
@@ -215,10 +218,18 @@ def _get_sam_datasets():
             print("[SAM] ERROR: Train dataset is empty!")
             print(f"  Check that SA1B_RAW_DIR ({SA1B_RAW_DIR}) and SAV_RAW_DIR "
                   f"({SAV_RAW_DIR}) each contain at least one non-empty tar/tar.gz "
-                  f"file, or that data/populate_segmentation_dataset.py has already "
+                  f"file, or that the segmentation pipeline of data/ (see README) has already "
                   f"produced a cached dump under SEG_LOCAL_DIR ({SEG_LOCAL_DEFAULT_DIR}).")
 
     return _sam_cache['train'], _sam_cache['val']
+
+def _random_slice(dataset, n, seed=42):
+    """A fixed random n-record slice of a dataset. The packed segmentation dataset has millions of records; a trial that walked all of it
+    (TUNE_EPOCHS passes) would never finish, so every decoder/student trial trains on TUNE_TOTAL_SAMPLES of them, the same ones each time."""
+    import random
+    if len(dataset) <= n:
+        return dataset
+    return torch.utils.data.Subset(dataset, sorted(random.Random(seed).sample(range(len(dataset)), n)))
 
 def get_sam_loaders(batch_size):
     train_dataset, val_dataset = _get_sam_datasets()
@@ -227,6 +238,8 @@ def get_sam_loaders(batch_size):
             "[SAM] Training dataset is empty (0 samples). See the [SAM] ERROR "
             "message above for what to check."
         )
+    train_dataset = _random_slice(train_dataset, TUNE_TOTAL_SAMPLES)
+    val_dataset = _random_slice(val_dataset, max(1, int(TUNE_TOTAL_SAMPLES * TUNE_VAL_RATIO)))
     train_loader = DataLoader(train_dataset, batch_size=batch_size, collate_fn=SAM_adaptive_collate, shuffle=True, num_workers=4)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, collate_fn=SAM_adaptive_collate, shuffle=False, num_workers=4)
     return train_loader, val_loader
@@ -296,7 +309,9 @@ def load_trained_encoders(args):
     img_encoder.eval()
     for p in img_encoder.parameters():
         p.requires_grad = False
-    return text_encoder.half(), img_encoder.half()
+    # fp32, matching train.py. They used to be cast to fp16 here, which is the raw .half() path
+    # that was removed from train.py as a suspected source of non-finite outputs.
+    return text_encoder, img_encoder
 
 def load_trained_text_encoder(args):
     txt_path = (_find_best_checkpoint(args.weights_dir, "clip_text")
@@ -436,20 +451,21 @@ def objective_prior(trial, hf_token, args):
     lr = trial.suggest_float("lr", 1e-5, 1e-2, log=True)
     num_layers = trial.suggest_int("num_layers", 1, 24)
     batch_size = trial.suggest_categorical("batch_size", [16, 32, 64])
-    weight_decay = trial.suggest_float("weight_decay", 1e-6, 1e-2, log=True)
+    # AdamW decoupled decay (train.py default 0.01), so this range sits well above the old
+    # L2 range of 1e-6..1e-2 that was searched under plain Adam.
+    weight_decay = trial.suggest_float("weight_decay", 1e-4, 1e-1, log=True)
     
     if batch_size * num_layers > PHASE_MEM_BUDGET["prior"]:
         raise optuna.exceptions.TrialPruned()
 
     gpu_cleanup()
-    scaler = torch.cuda.amp.GradScaler()
     train_loader, val_loader = get_laion_loaders(hf_token, batch_size=batch_size)
     
     # Load trained text encoder from CLIP phase (frozen)
     text_encoder, teacher = load_trained_encoders(args)
     
     prior = create_prior(num_layers=num_layers).to(device)
-    optimizer = torch.optim.Adam(prior.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(prior.parameters(), lr=lr, weight_decay=weight_decay)
 
     for epoch in range(TUNE_EPOCHS):
         prior.train()
@@ -461,16 +477,18 @@ def objective_prior(trial, hf_token, args):
             texts = texts.to(device)
             optimizer.zero_grad()
 
-            with torch.cuda.amp.autocast():
-                with torch.no_grad():
-                    text_emb    = text_encoder(texts)
-                    target_grid,_ = teacher(images)
-                    target_grid    = target_grid.float() 
-                prior_grid = prior(text_emb)
-                loss = PriorLoss(prior_grid, target_grid)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
+            # fp32 throughout, like train_prior (no autocast / GradScaler).
+            with torch.no_grad():
+                text_emb = text_encoder(texts).float()
+                target_grid, _ = teacher(images)
+                target_grid = target_grid.float()
+            prior_grid = prior(text_emb)
+            loss = PriorLoss(prior_grid, target_grid)
+            if not torch.isfinite(loss):
+                raise optuna.exceptions.TrialPruned()   # diverged: no point scoring it
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(prior.parameters(), max_norm=GRAD_CLIP_NORM)
+            optimizer.step()
             
         prior.eval()
         val_loss, iters = 0.0, 0
@@ -482,15 +500,19 @@ def objective_prior(trial, hf_token, args):
                 images = images.to(device)
                 texts = texts.to(device)
 
-                with torch.cuda.amp.autocast():
-                    text_emb    = text_encoder(texts)
-                    target_grid, _ = teacher(images)
-                    target_grid    = target_grid.float()
-                    prior_grid  = prior(text_emb)
-                    val_loss   += PriorLoss(prior_grid, target_grid).item()
+                text_emb = text_encoder(texts).float()
+                target_grid, _ = teacher(images)
+                target_grid = target_grid.float()
+                prior_grid = prior(text_emb)
+                v_loss = PriorLoss(prior_grid, target_grid).item()
+                if v_loss != v_loss or v_loss in (float("inf"), float("-inf")):
+                    continue   # non-finite batch: leave it out, as train.py does
+                val_loss += v_loss
                 iters += 1
 
-        val_loss = val_loss / max(1, iters)
+        if iters == 0:
+            raise optuna.exceptions.TrialPruned()   # every validation batch was non-finite; 0/0 must not score as 0.0
+        val_loss = val_loss / iters
         trial.report(val_loss, epoch)
         if trial.should_prune(): raise optuna.exceptions.TrialPruned()
         
@@ -765,13 +787,17 @@ def objective_student(trial, args):
 
 # ======================== Main ========================
 if __name__ == "__main__":
+    # Same as train.py: eval-mode forwards otherwise take the transformer inference fast path,
+    # which training does not, and validation was the only place non-finite outputs appeared.
+    if hasattr(torch.backends, "mha"):
+        torch.backends.mha.set_fastpath_enabled(False)
     parser = argparse.ArgumentParser(description="Optuna hyperparameter tuning for sequential model pipeline")
     
     # Required
-    parser.add_argument("--token", type=str, default=None,
+    parser.add_argument("--token", type=str, default=os.environ.get("HF_TOKEN"),
                         help="HuggingFace API token. Only actually needed as a download "
                              "fallback if the packed dataset at LAION_LOCAL_DEFAULT_DIR "
-                             "(data/build_laion_packed.py) isn't there yet.")
+                             "(see README) isn't there yet.")
     parser.add_argument("--phase", type=str, choices=["clip", "prior", "decoder", "student"], required=True)
     parser.add_argument("--trials", type=int, default=30)
     

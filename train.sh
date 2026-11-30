@@ -1,5 +1,4 @@
 #!/bin/bash
-#SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 #SBATCH --job-name=sam_clip_training
 #SBATCH --output=train-slurm-%A.%a.out
@@ -15,6 +14,9 @@ PYTHON_SCRIPT_NAME="train.py"
 VENV_NAME="visEnv"
 HF_TOKEN="_"
 WANDB_API_KEY="_"
+
+# Real credentials belong in $PROJECT_DIR/.secrets.env (git-ignored; see .secrets.env.example), not in this file: non-empty values there override the two above.
+[ -f "$PROJECT_DIR/load_secrets.sh" ] && . "$PROJECT_DIR/load_secrets.sh" && load_secrets
 
 # --- Sanity Checks ---
 if [ -z "$HF_TOKEN" ] || [ "$HF_TOKEN" = "_" ]; then
@@ -69,16 +71,16 @@ export OMP_NUM_THREADS=4
 # ~/scratch symlink, but set it explicitly so the run doesn't depend on that.
 export LAION_LOCAL_DIR=/gpfs/u/scratch/ZSIS/ZSISsrtk/laion
 # 0 = train on the entire packed corpus (mmap'd, no per-rank RAM blowup). Build
-# pack/ first with data/build_laion_packed.sh. A positive value truncates -- handy
+# pack/ first (the LAION packer was retired; see README). A positive value truncates -- handy
 # for a smoke test: sbatch --export=ALL,LAION_TOTAL_SAMPLES=50000 train.sh
 export LAION_TOTAL_SAMPLES=${LAION_TOTAL_SAMPLES:-0}
-# Validation records (held-out shard 39). data/build_laion_packed.py --finalize
-# writes up to 40k; keep this <= that.
+# Validation records (held-out shard 39). The LAION packer wrote up to 40k;
+# keep this <= that.
 export LAION_VAL_SIZE=${LAION_VAL_SIZE:-40000}
 
 # Segmentation/SAM-decoder/student phases are skipped by default -- that dataset
-# hasn't been generated yet (data/populate_segmentation_dataset.py,
-# data/generate_sam3_ground_truth.py). Once it has, re-enable with:
+# is trained by train_seg.sh (see README), not by this launcher. To run it from
+# here anyway, re-enable with:
 #   sbatch --export=ALL,ENABLE_SEGMENTATION=1 train.sh
 export ENABLE_SEGMENTATION=${ENABLE_SEGMENTATION:-0}
 
@@ -105,7 +107,22 @@ export LR_SCALE_EXPONENT=${LR_SCALE_EXPONENT:-1.0}
 #   e.g.: sbatch --export=ALL,PRIOR_EPOCHS=0 train.sh                 # CLIP only
 #         sbatch --export=ALL,CLIP_EPOCHS=0,PRIOR_EPOCHS=4 train.sh   # Prior only, once CLIP's checkpoint exists
 export CLIP_EPOCHS=${CLIP_EPOCHS:-10}
-export PRIOR_EPOCHS=${PRIOR_EPOCHS:-5}
+# Prior is off by default while CLIP is being trained at full scale. Set PRIOR_EPOCHS
+# explicitly to run it.
+export PRIOR_EPOCHS=${PRIOR_EPOCHS:-0}
+
+# Checkpoints for this run. Keep one directory per experiment: resume and pruning
+# act on whatever directory is configured, so sharing one can overwrite another run.
+export CHECKPOINT_DIR=${CHECKPOINT_DIR:-$PROJECT_DIR/weights_clip_full}
+# Prior reads its CLIP teacher from TEACHER_DIR (the ground-truth CLIP weights) and writes
+# its own checkpoints to PRIOR_CHECKPOINT_DIR, so Prior output never mixes into the teacher folder.
+export TEACHER_DIR=${TEACHER_DIR:-$PROJECT_DIR/weights}
+export PRIOR_CHECKPOINT_DIR=${PRIOR_CHECKPOINT_DIR:-$PROJECT_DIR/weights/prior}
+
+# Full-scale CLIP takes longer than one 48-hour allocation. Chain jobs with
+# dependencies; each one resumes from the latest checkpoint, including AdamW state:
+#   sbatch train.sh
+#   sbatch --dependency=afterany:<jobid> train.sh   # same env, resubmit until CLIP_EPOCHS is done
 
 ENV_BIN="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin"
 export PATH="$ENV_BIN:$PATH"

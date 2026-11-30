@@ -1,9 +1,8 @@
 #!/bin/bash
-#SBATCH --mail-user=surata@rpi.edu
 #SBATCH --mail-type=end,fail
 #SBATCH --job-name=sam_clip_tuning
-#SBATCH --output=tune-slurm-%j.out
-#SBATCH --error=tune-slurm-%j.err
+#SBATCH --output=logs/tune-slurm-%j.out
+#SBATCH --error=logs/tune-slurm-%j.err
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:1
 #SBATCH --time=48:00:00
@@ -16,7 +15,7 @@
 # Run them in order, updating PHASE and structural args each time:
 #
 #   1) PHASE="clip"    — no weights needed, tunes from scratch, reads LAION
-#      straight from the packed dataset (data/build_laion_packed.py) at
+#      straight from the packed LAION dataset (its builder was retired; see README) at
 #      LAION_LOCAL_DEFAULT_DIR -- no download, no --token needed.
 #      -> best trial's weights land in $WEIGHTS_DIR/tune/clip/trial_NN_loss_X;
 #         also usable directly if you've already trained CLIP via train.py
@@ -43,13 +42,19 @@
 # --- User-configurable ---
 PROJECT_DIR="/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research"
 PYTHON_SCRIPT_NAME="tune.py"
-VENV_NAME="visEnv"
-HF_TOKEN=""   # optional -- only used as a download fallback if the packed
-              # LAION dataset isn't at LAION_LOCAL_DEFAULT_DIR yet
+VENV_NAME=${VENV_NAME:-segEnv}    # the decoder/student sweeps read the segmentation pack; visEnv still works for them
+HF_TOKEN=${HF_TOKEN:-}   # optional -- only used as a download fallback if the packed
+                         # LAION dataset isn't at LAION_LOCAL_DEFAULT_DIR yet
+# A token in $PROJECT_DIR/.secrets.env (git-ignored) is used when this one is empty or the file has a value.
+[ -f "$PROJECT_DIR/load_secrets.sh" ] && . "$PROJECT_DIR/load_secrets.sh" && load_secrets
 
-# Current phase to tune (change per run)
-PHASE="clip"
-N_TRIALS=30
+# Every setting below can be overridden at submission time, e.g.
+#   sbatch --export=ALL,PHASE=prior,N_TRIALS=12,TUNE_TOTAL_SAMPLES=60000 tune.sh
+# (Assigning them unconditionally here made --export a silent no-op: a PHASE=prior
+# submission still ran the CLIP sweep.) Defaults now target the next phase to tune,
+# since the CLIP phase is done and its ground-truth weights live in $WEIGHTS_DIR.
+PHASE=${PHASE:-prior}
+N_TRIALS=${N_TRIALS:-30}
 
 # Per-trial training depth (env-read by tune.py, not CLI flags -- see there).
 # Defaults there (2500 samples, 1 epoch) gave every "clip" trial only ~15-62
@@ -60,32 +65,37 @@ N_TRIALS=30
 # wall-clock -- N_TRIALS samples the hyperparameter space wider, these sample
 # the loss curve deep enough per trial to actually tell trials apart. Tune to
 # your time budget.
-TUNE_TOTAL_SAMPLES=20000
-TUNE_EPOCHS=2
-TUNE_VAL_RATIO=0.2
+TUNE_TOTAL_SAMPLES=${TUNE_TOTAL_SAMPLES:-20000}
+TUNE_EPOCHS=${TUNE_EPOCHS:-2}
+TUNE_VAL_RATIO=${TUNE_VAL_RATIO:-0.2}
 
 # Path to trained weights from previous phases (also where this phase's own
 # best trial gets saved, under weights/tune/<phase>/). Defaults to the same
 # directory train.py's HYPERPARAMS["CHECKPOINT_DIR"] writes to, so a phase-2+
 # run here picks up an actual train.py checkpoint with no manual copying.
-WEIGHTS_DIR="$PROJECT_DIR/weights"
+WEIGHTS_DIR=${WEIGHTS_DIR:-$PROJECT_DIR/weights}
 
 # Structural params from previous tuning results (must match saved weights).
 # Update these after each phase completes with the best trial's values.
 # TXT_ENC_LAYERS/IMG_ENC_LAYERS below are from the completed "clip" sweep's best
 # trial (also now train.py's CLIP_TEXT_LAYERS/CLIP_IMAGE_LAYERS default).
-TXT_ENC_LAYERS=19
-IMG_ENC_LAYERS=5
-PRIOR_LAYERS=12
-SAM_ENC_LAYERS=1
-SAM_DEC_LAYERS=4
-SAM_MEMORY=10
-TEACHER_WARMUP_EPOCHS=3
+TXT_ENC_LAYERS=${TXT_ENC_LAYERS:-19}
+IMG_ENC_LAYERS=${IMG_ENC_LAYERS:-5}
+PRIOR_LAYERS=${PRIOR_LAYERS:-12}
+SAM_ENC_LAYERS=${SAM_ENC_LAYERS:-1}
+SAM_DEC_LAYERS=${SAM_DEC_LAYERS:-4}
+SAM_MEMORY=${SAM_MEMORY:-3}          # train.py builds the decoder with create_SAM() = 3; the decoder sweep searches 1 to 3
+TEACHER_WARMUP_EPOCHS=${TEACHER_WARMUP_EPOCHS:-3}
 
 # --- Sanity Checks ---
+case "$PHASE" in
+    clip|prior|decoder|student) ;;
+    *) echo "Error: PHASE must be clip, prior, decoder, or student (got '$PHASE')."; exit 1 ;;
+esac
+
 if [ -z "$HF_TOKEN" ]; then
     echo "Note: HF_TOKEN not set -- fine as long as the packed LAION dataset"
-    echo "  already exists at LAION_LOCAL_DEFAULT_DIR (data/build_laion_packed.py)."
+    echo "  already exists at LAION_LOCAL_DEFAULT_DIR (see README)."
     echo "  --token is omitted below; it's only needed as a download fallback."
 fi
 
@@ -100,14 +110,17 @@ if [ ! -f "$PYTHON_SCRIPT_PATH" ]; then
     exit 1
 fi
 
-# Auto-create weights dir and warn if empty (tuning will use random init as fallback)
+# Phases after "clip" tune against the trained CLIP encoders. Without them tune.py silently
+# falls back to random weights and the sweep ranks trials against a meaningless teacher,
+# so stop here instead of burning the GPU allocation.
 if [ "$PHASE" != "clip" ]; then
-    mkdir -p "$WEIGHTS_DIR"
-    if [ -z "$(ls -A "$WEIGHTS_DIR" 2>/dev/null)" ]; then
-        echo "WARNING: WEIGHTS_DIR '$WEIGHTS_DIR' is empty."
-        echo "  Phase '$PHASE' will use random initialization for upstream components."
-        echo "  Results are approximate — retune (or run train.py first) for best accuracy."
-    fi
+    for part in clip_text clip_image; do
+        if ! ls "$WEIGHTS_DIR"/${part}_best_epoch_* >/dev/null 2>&1; then
+            echo "Error: no ${part}_best_epoch_* checkpoint in $WEIGHTS_DIR."
+            echo "  Phase '$PHASE' needs the trained CLIP weights there (set WEIGHTS_DIR=... to point elsewhere)."
+            exit 1
+        fi
+    done
 fi
 
 # --- Environment Setup ---

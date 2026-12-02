@@ -54,19 +54,21 @@
 # SEG_MAX_STEPS_PER_EPOCH, SAM_DECODER_EPOCHS, TEACHER_STUDENT_EPOCHS, SEG_MAX_FRAMES, SEG_NUM_WORKERS, GRAD_CLIP_NORM, SEG_LOG_EVERY, PROJECT_DIR, VENV_NAME.
 
 # --- User-configurable ---
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 VENV_NAME=${VENV_NAME:-segEnv}
-SEG_DIR=${SEG_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation}
+SEG_DIR=${SEG_DIR:-$CLUSTER_HOME/scratch/segmentation}
 STAGES=${STAGES:-decoder,student}
 
-# --- Credentials (never committed): the environment, else $PROJECT_DIR/.secrets.env (git-ignored; copy .secrets.env.example), else, for old setups, the key kept in train.sh ---
+# --- Credentials (never committed): the environment, else $PROJECT_DIR/.secrets.env (git-ignored; see the README), else, for old setups, the key kept in train.sh ---
 [ -f "$PROJECT_DIR/load_secrets.sh" ] && . "$PROJECT_DIR/load_secrets.sh" && load_secrets
 # --- Weights & Biases key: environment first, then the one place it is kept today (train.sh) ---
 if [ -z "${WANDB_API_KEY:-}" ] && [ -f "$PROJECT_DIR/train.sh" ]; then
     WANDB_API_KEY=$(grep -m1 '^WANDB_API_KEY=' "$PROJECT_DIR/train.sh" | sed -e 's/^WANDB_API_KEY=//' -e 's/^"//' -e 's/"$//')
 fi
 if [ ${#WANDB_API_KEY} -ne 40 ]; then
-    echo "Error: WANDB_API_KEY must be exactly 40 characters (got ${#WANDB_API_KEY}). Put it in .secrets.env (see .secrets.env.example) or export it. Get it from https://wandb.ai/authorize."
+    echo "Error: WANDB_API_KEY must be exactly 40 characters (got ${#WANDB_API_KEY}). Put it in .secrets.env (see the README) or export it. Get it from https://wandb.ai/authorize."
     exit 1
 fi
 
@@ -84,7 +86,7 @@ module load gcc
 export http_proxy=http://proxy:8888 https_proxy=http://proxy:8888 HTTP_PROXY=http://proxy:8888 HTTPS_PROXY=http://proxy:8888
 export WANDB_CORE=false
 export OMP_NUM_THREADS=4
-export PATH="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
+export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 
 # --- What train.py is told (all of these are read from the environment in train.py's HYPERPARAMS) ---
 export ENABLE_SEGMENTATION=1

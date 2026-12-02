@@ -37,6 +37,7 @@ import io
 import json
 import math
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import sys
 import time
 
@@ -464,7 +465,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("export", help="(cluster, CPU) pick entries and write the transfer pack")
-    e.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation"))
+    e.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", os.path.join(SCRATCH_ROOT, "segmentation")))
     e.add_argument("--rejected-dir", default=None, help="default <seg-dir>/rejected_parts")
     e.add_argument("--out", required=True)
     e.add_argument("--main-count", type=int, default=0, help="about this many entries of the main pack, spread uniformly (0 = all 7,081,185)")

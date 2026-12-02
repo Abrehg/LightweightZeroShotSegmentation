@@ -26,16 +26,18 @@
 # dataset's masks (median IoU, share above 0.5) is the check; a large gap there, on the ordinary main-pack entries, would mean the old PyTorch changes the model's answers.
 #
 #   Once, on a login node (needs a Hugging Face token of an account with access to facebook/sam3; it is stored in ~/.cache/huggingface/token, never in these scripts):
-#       /gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/segEnv/bin/python -c "from huggingface_hub import login; login()"
+#       $CLUSTER_HOME/barn/miniconda3/envs/segEnv/bin/python -c "from huggingface_hub import login; login()"
 #   sbatch data/sam3_env.sh
 #
 # Tunables (env): VENV_NAME (default sam3Env), SAM3_INPUT (default <scratch>/sam3_input_pilot), SAM3_MODEL_DIR (default <scratch>/models/sam3), SAM3_SRC (default <scratch>/sam3_src),
 # PROBE_OUT (default <scratch>/sam3_labels_probe), PROBE_SHARDS (default 0,4), LIMIT (default 300), PROJECT_DIR.
 
 set -uo pipefail
-SCRATCH=${SCRATCH:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch}
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
-CONDA_ROOT=${CONDA_ROOT:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+SCRATCH=${SCRATCH:-$CLUSTER_HOME/scratch}
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
+CONDA_ROOT=${CONDA_ROOT:-$CLUSTER_HOME/barn/miniconda3}
 VENV_NAME=${VENV_NAME:-sam3Env}
 ENV_DIR=$CONDA_ROOT/envs/$VENV_NAME
 SAM3_INPUT=${SAM3_INPUT:-$SCRATCH/sam3_input_pilot}

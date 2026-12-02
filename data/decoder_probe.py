@@ -25,6 +25,7 @@ import glob
 import json
 import math
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import queue
 import sys
 import threading
@@ -573,7 +574,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("cache", help="build the memory-mapped samples and the Prior grids (once)")
     c.add_argument("--cache-dir", required=True)
-    c.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation"))
+    c.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", os.path.join(SCRATCH_ROOT, "segmentation")))
     c.add_argument("--teacher-dir", default=os.environ.get("TEACHER_DIR", os.path.join(REPO_ROOT, "weights")))
     c.add_argument("--n-train", type=int, default=64000)
     c.add_argument("--n-val", type=int, default=1200)
@@ -597,7 +598,7 @@ def main():
     r.add_argument("--no-amp", dest="amp", action="store_false")
     r.add_argument("--grid-dim", type=int, default=512, help="width of the grid decoders (a small value is for tests)")
     r.add_argument("--grid-layers", type=int, default=None, help="layers of the grid decoders (a small value is for tests); overrides the 4 + 4 default")
-    r.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/weights_seg"), help="where the first run's decoder checkpoints are (the ref- rows)")
+    r.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", os.path.join(SCRATCH_ROOT, "weights_seg")), help="where the first run's decoder checkpoints are (the ref- rows)")
     r.add_argument("--no-reference", action="store_true")
     r.add_argument("--save-weights", action="store_true", help="also keep each configuration's final weights in --out-dir")
     r.add_argument("--device", default=None)

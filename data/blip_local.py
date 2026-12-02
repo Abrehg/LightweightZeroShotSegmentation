@@ -10,6 +10,7 @@ stops and says which command to run (data/fetch_blip.sh).
 """
 import json
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 
 MODEL_ID = "Salesforce/instructblip-flan-t5-xl"
 # A specific commit, so the local copy is reproducible. Override with --revision on fetch_blip.py.
@@ -20,7 +21,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The model copies are about 16 GB (captioner) and 15 GB (judge); the home area's quota is about 10 GB, so on the cluster they live on scratch. That folder is
 # used whenever it exists (MODELS_DIR overrides it); on a laptop or in a test the copy goes under <repo>/assets as before. BLIP_LOCAL_DIR / JUDGE_LOCAL_DIR
 # still name an exact directory.
-SCRATCH_MODELS_DIR = os.environ.get("MODELS_DIR") or "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/models"
+SCRATCH_MODELS_DIR = os.environ.get("MODELS_DIR") or os.path.join(SCRATCH_ROOT, "models")
 
 
 def default_model_dir(name):

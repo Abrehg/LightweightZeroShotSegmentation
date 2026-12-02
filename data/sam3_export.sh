@@ -13,17 +13,19 @@
 # No GPU, no model. Each entry = image + caption text + a key into the training chain (+ the dataset's mask, used afterwards only to measure agreement). Finished shards are skipped on a resubmit.
 #
 #   sbatch data/sam3_export.sh                                                   # the PILOT: 20,000 main + 20,000 distillation-only entries, about 2 GB, a few minutes
-#   sbatch --export=ALL,MAIN_COUNT=0,REJECTED_COUNT=0,OUT=/gpfs/u/home/ZSIS/ZSISsrtk/scratch/sam3_input_full data/sam3_export.sh     # everything: 11.2 M entries, about 590 GB (hours)
+#   sbatch --export=ALL,MAIN_COUNT=0,REJECTED_COUNT=0,OUT=$CLUSTER_HOME/scratch/sam3_input_full data/sam3_export.sh     # everything: 11.2 M entries, about 590 GB (hours)
 #
 # Tunables (env): MAIN_COUNT (default 20000; 0 = all), REJECTED_COUNT (default 20000; 0 = all), OUT (default <scratch>/sam3_input_pilot), SEG_DIR, SHARD_SIZE (default 5000), WORKERS (default 8),
 # PROJECT_DIR, VENV_NAME. Changing MAIN_COUNT / REJECTED_COUNT / SHARD_SIZE for an existing OUT is refused (use a new OUT).
 
 set -uo pipefail
-SCRATCH=${SCRATCH:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+SCRATCH=${SCRATCH:-$CLUSTER_HOME/scratch}
 SEG_DIR=${SEG_DIR:-$SCRATCH/segmentation}
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 VENV_NAME=${VENV_NAME:-segEnv}
-export PATH="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
+export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 cd "$PROJECT_DIR"
 mkdir -p logs
 OUT=${OUT:-$SCRATCH/sam3_input_pilot}

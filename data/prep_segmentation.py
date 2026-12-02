@@ -24,12 +24,13 @@ import fcntl
 import gzip
 import json
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import shutil
 import sys
 import time
 import zipfile
 
-DEFAULT_SEG_DIR = "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation"
+DEFAULT_SEG_DIR = os.path.join(SCRATCH_ROOT, "segmentation")
 CHUNK = 8 << 20
 
 # Shipped inside SA1B_transfer.zip. Extracted for reading only, under a name that cannot be mistaken

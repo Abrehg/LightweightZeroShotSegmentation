@@ -14,10 +14,12 @@
 #   sbatch --export=ALL,SHARD=3 data/restyle_captions.sh
 # Tunables (env): SHARD, DATASET (sa1b|sav), SPLITS, SEG_DIR, PROJECT_DIR, VENV_NAME. Safe to run twice; the original is kept as <split>.approved_style.json.gz.
 set -euo pipefail
-SEG_DIR=${SEG_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation}
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+SEG_DIR=${SEG_DIR:-$CLUSTER_HOME/scratch/segmentation}
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 VENV_NAME=${VENV_NAME:-segEnv}
-export PATH="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
+export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 cd "$PROJECT_DIR"
 DIR="$SEG_DIR/captioned/${DATASET:-sa1b}/$(printf 'shard_%02d' "${SHARD:-0}")"
 echo "=== $(date) restyling $DIR ==="

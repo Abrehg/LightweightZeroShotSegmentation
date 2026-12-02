@@ -30,6 +30,7 @@ import glob
 import json
 import math
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import queue
 import sys
 import threading
@@ -643,7 +644,7 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def teacher_args(q):
-        q.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/weights_seg_v2"), help="the folder of the finished decoder run (its best checkpoint is the teacher)")
+        q.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", os.path.join(SCRATCH_ROOT, "weights_seg_v2")), help="the folder of the finished decoder run (its best checkpoint is the teacher)")
         q.add_argument("--teacher-checkpoint", default=None, help="a specific decoder checkpoint instead of the best one in --checkpoint-dir")
         q.add_argument("--teacher-variant", default=os.environ.get("SAM_VARIANT", "grid28"), choices=("grid", "grid28"))
         q.add_argument("--teacher-dim", type=int, default=0, help="width of the teacher decoder (a small value is for tests)")

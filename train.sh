@@ -9,13 +9,13 @@
 #SBATCH --qos=dcs-48hr
 
 # --- User-configurable ---
-PROJECT_DIR="/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research"
+PROJECT_DIR="${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
 PYTHON_SCRIPT_NAME="train.py"
 VENV_NAME="visEnv"
 HF_TOKEN="_"
 WANDB_API_KEY="_"
 
-# Real credentials belong in $PROJECT_DIR/.secrets.env (git-ignored; see .secrets.env.example), not in this file: non-empty values there override the two above.
+# Real credentials belong in $PROJECT_DIR/.secrets.env (git-ignored; see the README), not in this file: non-empty values there override the two above.
 [ -f "$PROJECT_DIR/load_secrets.sh" ] && . "$PROJECT_DIR/load_secrets.sh" && load_secrets
 
 # --- Sanity Checks ---
@@ -67,9 +67,9 @@ export OMP_NUM_THREADS=4
 # --- LAION data location & size ---
 # The extracted 40-shard corpus (~40M pairs) plus the packed dataset (pack/) and
 # val.jsonl.gz live here. Canonical scratch path; data/custom400m.py's default
-# (/gpfs/u/home/ZSIS/ZSISsrtk/scratch/laion) resolves to the same place via the
+# ($CLUSTER_HOME/scratch/laion) resolves to the same place via the
 # ~/scratch symlink, but set it explicitly so the run doesn't depend on that.
-export LAION_LOCAL_DIR=/gpfs/u/scratch/ZSIS/ZSISsrtk/laion
+export LAION_LOCAL_DIR=${LAION_LOCAL_DIR:-$CLUSTER_HOME/scratch/laion}
 # 0 = train on the entire packed corpus (mmap'd, no per-rank RAM blowup). Build
 # pack/ first (the LAION packer was retired; see README). A positive value truncates -- handy
 # for a smoke test: sbatch --export=ALL,LAION_TOTAL_SAMPLES=50000 train.sh
@@ -124,7 +124,7 @@ export PRIOR_CHECKPOINT_DIR=${PRIOR_CHECKPOINT_DIR:-$PROJECT_DIR/weights/prior}
 #   sbatch train.sh
 #   sbatch --dependency=afterany:<jobid> train.sh   # same env, resubmit until CLIP_EPOCHS is done
 
-ENV_BIN="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin"
+ENV_BIN="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin"
 export PATH="$ENV_BIN:$PATH"
 
 # Verify Python and pip are from the venv

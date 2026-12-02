@@ -15,7 +15,7 @@ not in this repository. Most `.sh` files are sbatch launchers whose header expla
 | `models/` | `clip_model.py`, `prior_model.py` (finished stages), `SAM_model.py` (the teacher decoder; `SAM_VARIANT` = `legacy` / `grid` / `grid28`; `make_optimizer`), `distill_model.py` (the student, its padding mask, the Prior readout head and the losses). |
 | `assets/clip_tokenizer/` | Local copy of the CLIP tokenizer. |
 | `CHANGES.md` | Dated log of every change and finding. |
-| `.secrets.env.example`, `load_secrets.sh`, `submit.sh` | Template for the git-ignored `.secrets.env` (HF token, W&B key, notification address), the helper the launchers source to read it (only non-empty values are used), and `submit.sh` = `sbatch` that adds `--mail-user` from it. |
+| `load_secrets.sh`, `submit.sh` | The helper the launchers source to read it (only non-empty values are used), and `submit.sh` = `sbatch` that adds `--mail-user` from it. |
 | Ignored by git | `weights/` (final CLIP and Prior, ≈5 GB), `logs/`, `wandb/`, `diagnostics/` (probe and evaluation results), `benchmarks/`, `review*/` (caption review pages and labels). |
 
 ## `data/`, in order
@@ -57,7 +57,7 @@ not in this repository. Most `.sh` files are sbatch launchers whose header expla
 
 ## Removed from the tree
 
-Retired code is in the git history (commit `4df9246` and earlier), not in the working tree: the LAION data builders and verifiers (the corpus was deleted after CLIP and the Prior were trained), the first
+Retired code is in the git history (commit `4df9246` and earlier) and in the git-ignored local folder `archive/`, not in the tracked tree: the LAION data builders and verifiers (the corpus was deleted after CLIP and the Prior were trained), the first
 segmentation builder (`populate_segmentation_dataset.py` and its subset scripts), the truth-guided SAM 3 mask generator (replaced by `sam3_labels.py`), an old end-to-end test, and `models/predict.py`.
 
 ## Where the data is (cluster scratch)

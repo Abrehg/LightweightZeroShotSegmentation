@@ -19,15 +19,17 @@
 #   sbatch --export=ALL,VERIFY_ONLY=1 data/fetch_blip.sh
 #
 # Needs about 16.1 GB free where it lands, and the quota counts what is already there: the judge copy (15.2 GB) plus this one did not fit in barn together.
-# Put it on scratch with BLIP_LOCAL_DIR=/gpfs/u/home/ZSIS/ZSISsrtk/scratch/models/instructblip-flan-t5-xl (and pass the same value to caption_segmentation.sh).
+# Put it on scratch with BLIP_LOCAL_DIR=$CLUSTER_HOME/scratch/models/instructblip-flan-t5-xl (and pass the same value to caption_segmentation.sh).
 # Tunables (env): BLIP_LOCAL_DIR (default scratch/models/instructblip-flan-t5-xl), HASH, SMOKE, VERIFY_ONLY, PROJECT_DIR, VENV_NAME.
 # Safe to resubmit: finished downloads are reused.
 
 set -euo pipefail
 
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 VENV_NAME=${VENV_NAME:-segEnv}
-export PATH="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
+export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 
 export http_proxy=http://proxy:8888 https_proxy=http://proxy:8888 HTTP_PROXY=http://proxy:8888 HTTPS_PROXY=http://proxy:8888
 export HF_HUB_HTTP_TIMEOUT=300

@@ -26,14 +26,16 @@
 # The layer counts of the frozen text encoder and Prior come from CLIP_TEXT_LAYERS / PRIOR_LAYERS exactly as in train.py (defaults 19 / 12); leave them alone.
 
 set -uo pipefail
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 VENV_NAME=${VENV_NAME:-segEnv}
-SEG_DIR=${SEG_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation}
+SEG_DIR=${SEG_DIR:-$CLUSTER_HOME/scratch/segmentation}
 CACHE_DIR=${CACHE_DIR:-$(dirname "$SEG_DIR")/probe_cache}
 CHECKPOINT_DIR=${CHECKPOINT_DIR:-$(dirname "$SEG_DIR")/weights_seg}
 TEACHER_DIR=${TEACHER_DIR:-$PROJECT_DIR/weights}
 OUT_DIR=${OUT_DIR:-$PROJECT_DIR/diagnostics/probe_$(date +%m%d_%H%M)}
-export PATH="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
+export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 export OMP_NUM_THREADS=4
 cd "$PROJECT_DIR"
 mkdir -p logs diagnostics "$OUT_DIR"

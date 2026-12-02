@@ -29,10 +29,12 @@
 # The shard count should be a multiple of the number of GPUs (otherwise some GPUs idle at the end): the pilot's 8 shards on 6 GPUs keep two of them busy for a second round.
 
 set -uo pipefail
-SCRATCH=${SCRATCH:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch}
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+SCRATCH=${SCRATCH:-$CLUSTER_HOME/scratch}
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 VENV_NAME=${VENV_NAME:-sam3Env}
-export PATH="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
+export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 SEG_DIR=${SEG_DIR:-}
 INPUT=${INPUT:-$SCRATCH/sam3_input_pilot}
 if [ -n "$SEG_DIR" ]; then OUT=${OUT:-$SCRATCH/sam3_labels}; else OUT=${OUT:-$SCRATCH/sam3_labels_pilot}; fi

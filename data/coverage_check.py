@@ -26,6 +26,7 @@ import collections
 import json
 import math
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import random
 import sys
 import time
@@ -131,9 +132,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--first-labels", default=os.path.join(REPO_ROOT, "review", "review_labels.jsonl"))
     p.add_argument("--v3-labels", default=os.path.join(REPO_ROOT, "review_v3", "review_v3_labels.jsonl"))
-    p.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation"))
+    p.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", os.path.join(SCRATCH_ROOT, "segmentation")))
     p.add_argument("--teacher-dir", default=os.environ.get("TEACHER_DIR", os.path.join(REPO_ROOT, "weights")), help="CLIP text and Prior weights")
-    p.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/weights_seg_v2"))
+    p.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", os.path.join(SCRATCH_ROOT, "weights_seg_v2")))
     p.add_argument("--variant", default=os.environ.get("SAM_VARIANT", "grid28"))
     p.add_argument("--device", default=None)
     p.add_argument("--records-cache", default=None, help="a file in which the decoded records are kept, so that a rerun does not read the shards again (about 8 minutes a shard over a network mount)")

@@ -22,12 +22,13 @@ import gzip
 import json
 import multiprocessing
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import re
 import sys
 import time
 import zlib
 
-DEFAULT_SEG_DIR = os.environ.get("SEG_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation")
+DEFAULT_SEG_DIR = os.environ.get("SEG_DIR", os.path.join(SCRATCH_ROOT, "segmentation"))
 MARKER = re.compile(rb'"type"\s*:\s*"(image|video)"')
 OVERLAP = 64                       # longer than any marker, so a marker split across two chunks is still seen once
 CHUNK = 16 * 2**20

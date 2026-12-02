@@ -4,18 +4,23 @@
 # In a launcher, after PROJECT_DIR is set:
 #     [ -f "$PROJECT_DIR/load_secrets.sh" ] && . "$PROJECT_DIR/load_secrets.sh" && load_secrets
 #
-# The file is $SECRETS_FILE, else $PROJECT_DIR/.secrets.env, else .secrets.env next to this script (copy .secrets.env.example). It is plain shell: KEY="value" lines.
-# Variables read: HF_TOKEN, WANDB_API_KEY, NOTIFY_EMAIL (where SLURM mails job end / failure; see sbatch_mail below). Only NON-EMPTY values are used: an empty or missing entry leaves what the launcher already has (an exported variable, an old value in the
+# The file is $SECRETS_FILE, else .secrets.env in the first of $PROJECT_DIR, $SLURM_SUBMIT_DIR (where the job was submitted), the current folder, or next to this script (create it: see the README).
+# It is plain shell: KEY="value" lines.
+# Variables read: HF_TOKEN, WANDB_API_KEY, NOTIFY_EMAIL (where SLURM mails job end / failure; see sbatch_mail below), CLUSTER_HOME (this account's home folder on the cluster: the launchers derive
+# SCRATCH, PROJECT_DIR and CONDA_ROOT from it, so no path of the account is written into a committed script). Only NON-EMPTY values are used: an empty or missing entry leaves what the launcher already has (an exported variable, an old value in the
 # script) untouched, so filling in the file is what switches a launcher over, and an empty file breaks nothing.
 load_secrets() {
-    local file name value perm
+    local file="" name value perm cand
     if [ -n "${SECRETS_FILE:-}" ]; then file=$SECRETS_FILE
-    elif [ -n "${PROJECT_DIR:-}" ]; then file=$PROJECT_DIR/.secrets.env
-    else file=$(dirname "${BASH_SOURCE[0]}")/.secrets.env; fi
-    [ -f "$file" ] || return 0
+    else
+        for cand in "${PROJECT_DIR:-}" "${SLURM_SUBMIT_DIR:-}" "$PWD" "$(dirname "${BASH_SOURCE[0]}")"; do
+            if [ -n "$cand" ] && [ -f "$cand/.secrets.env" ]; then file=$cand/.secrets.env; break; fi
+        done
+    fi
+    [ -n "$file" ] && [ -f "$file" ] || return 0
     perm=$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file" 2>/dev/null || true)
     case "$perm" in ""|600|400) ;; *) echo "Warning: $file is readable by other users (mode $perm); run: chmod 600 $file" >&2 ;; esac
-    for name in HF_TOKEN WANDB_API_KEY NOTIFY_EMAIL; do
+    for name in HF_TOKEN WANDB_API_KEY NOTIFY_EMAIL CLUSTER_HOME; do
         # the file is read in a subshell, so nothing else it contains leaks into the launcher
         value=$( set +u; . "$file" >/dev/null 2>&1; eval "printf %s \"\${$name:-}\"" ) || true
         value=${value%$'\r'}

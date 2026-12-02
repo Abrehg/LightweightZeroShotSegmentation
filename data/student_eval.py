@@ -1,6 +1,6 @@
 """Is the teacher's influence on the distilled student real? Measured on the validation split, from the saved checkpoints of the student phase (CHANGES.md 7zzy).
 
-    SAM_VARIANT=grid28 python data/student_eval.py --checkpoint-dir /gpfs/u/home/ZSIS/ZSISsrtk/scratch/weights_seg_v2          # best checkpoints, all 1,200 validation frames (one GPU: about 10 minutes)
+    SAM_VARIANT=grid28 python data/student_eval.py --checkpoint-dir $SCRATCH/weights_seg_v2          # best checkpoints, all 1,200 validation frames (one GPU: about 10 minutes)
     SAM_VARIANT=grid28 python data/student_eval.py --checkpoint-dir ... --which final --max-samples 200 --device cpu
 
 Models (found in --checkpoint-dir by their names): the fine-tuned teacher (student_phase_teacher), the DISTILLED student (student_phase_student: the truth + the teacher's mask term + the Prior readout),
@@ -28,6 +28,7 @@ import glob
 import json
 import math
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import random
 import re
 import sys
@@ -106,9 +107,9 @@ def fmt(xs, digits=4):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/weights_seg_v2"))
+    p.add_argument("--checkpoint-dir", default=os.environ.get("CHECKPOINT_DIR", os.path.join(SCRATCH_ROOT, "weights_seg_v2")))
     p.add_argument("--teacher-dir", default=os.environ.get("TEACHER_DIR", os.path.join(REPO_ROOT, "weights")), help="CLIP text and Prior weights")
-    p.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation"))
+    p.add_argument("--seg-dir", default=os.environ.get("SEG_DIR", os.path.join(SCRATCH_ROOT, "segmentation")))
     p.add_argument("--which", choices=("best", "final"), default="best")
     p.add_argument("--max-samples", type=int, default=1200)
     p.add_argument("--device", default=None)

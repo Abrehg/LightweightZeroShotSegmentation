@@ -15,7 +15,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p logs          # SLURM does not create the folder the #SBATCH --output lines point into
-SEG=${SEG_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+SEG=${SEG_DIR:-$CLUSTER_HOME/scratch/segmentation}
 SRC=${SRC:-$SEG/verified/sa1b_sample500k/shard_00}
 TRIAL=${TRIAL_DIR:-$SEG/trial}
 

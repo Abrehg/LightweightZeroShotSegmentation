@@ -32,7 +32,9 @@
 # CAPTION_BATCH_SIZE, SPLITS, SEG_DIR, VENV_NAME, ...), PER_ROUND_HOURS (override the round-length estimate).
 
 set -uo pipefail
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 cd "$PROJECT_DIR"
 SELF="$PROJECT_DIR/data/run_shards_gpu.sh"      # not $0: on a multi-node job $0 is a spool copy that exists on the first node only
 STAGE=${STAGE:-judge}

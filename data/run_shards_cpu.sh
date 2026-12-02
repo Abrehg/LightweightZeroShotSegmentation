@@ -12,7 +12,7 @@
 # CPU stages for many shards inside ONE job, WORKERS shards at a time (the account may run only 2 to 3 jobs at once, so a 30-task array ran 2 at a time).
 #
 #   sbatch --export=ALL,TASK=tokenize,SHARDS="0-29" data/run_shards_cpu.sh           # token ids in place on verified/sa1b/shard_NN (about 30 min a shard, 16 at a time)
-#   sbatch --export=ALL,TASK=rethreshold,SHARDS="0-29",COHERENT_MIN=0.6,BACKGROUND_MAX=0.4,DST_ROOT=/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation/verified_t2/sa1b \
+#   sbatch --export=ALL,TASK=rethreshold,SHARDS="0-29",COHERENT_MIN=0.6,BACKGROUND_MAX=0.4,DST_ROOT=$CLUSTER_HOME/scratch/segmentation/verified_t2/sa1b \
 #          data/run_shards_cpu.sh       # new thresholds from the stored probabilities into a NEW folder (no model); tokenize THAT folder next (VERIFIED_ROOT=...)
 #
 # Per-shard logs: logs/seg-shards-cpu-slurm-<jobid>.shard<NN>.log. Exit status is non-zero if any shard failed; resubmit the same command to continue
@@ -20,7 +20,9 @@
 # (tokenize: which verified folder to work on), DST_ROOT / COHERENT_MIN / BACKGROUND_MAX (rethreshold), SEG_DIR, VENV_NAME, PROJECT_DIR.
 
 set -uo pipefail
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 cd "$PROJECT_DIR"
 mkdir -p logs
 TASK=${TASK:-tokenize}

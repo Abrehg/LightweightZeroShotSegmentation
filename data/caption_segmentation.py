@@ -35,6 +35,7 @@ import hashlib
 import io
 import json
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import random
 import re
 import sys
@@ -45,7 +46,7 @@ sys.path.insert(0, REPO_ROOT)
 
 from data.blip_local import DEFAULT_LOCAL_DIR, local_model_ready  # noqa: E402
 
-DEFAULT_SEG_DIR = "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation"
+DEFAULT_SEG_DIR = os.path.join(SCRATCH_ROOT, "segmentation")
 PROMPTS = [
     "Describe the subject of the image using a short, descriptive search query.",
     "A simple description of the subject, including its main color and what it is doing.",

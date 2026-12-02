@@ -1,4 +1,4 @@
-# ---- credentials: never commit. Put real keys in .secrets.env (copy .secrets.env.example) ----
+# ---- credentials: never commit. Put real keys in .secrets.env (see the README) ----
 .secrets.env
 *.env
 
@@ -28,6 +28,8 @@ benchmarks/
 review/
 review_v2/
 review_v3/
+# retired code and old notes moved out of the tree: kept locally, not published (everything in it except two files is also in git history)
+archive/
 
 # ---- local copies of fetched models (tens of GB; fetched by data/fetch_*.py) ----
 assets/instructblip-flan-t5-xl/

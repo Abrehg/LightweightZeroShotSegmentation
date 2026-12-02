@@ -1,6 +1,7 @@
 import torch
 from torch.utils.data import Dataset
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import time
 import random
 import itertools
@@ -47,7 +48,7 @@ _CLIP_NORMALIZE = transforms.Normalize(mean=OPENAI_DATASET_MEAN, std=OPENAI_DATA
 LAION_IMAGE_SIZE = 256
 LAION_JPEG_QUALITY = 85
 LAION_LOCAL_DEFAULT_DIR = os.environ.get(
-    "LAION_LOCAL_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/laion"
+    "LAION_LOCAL_DIR", os.path.join(SCRATCH_ROOT, "laion")
 )
 
 

@@ -19,7 +19,9 @@
 #   sbatch data/student_probe_round3.sh
 #
 # Same tunables as data/student_probe.sh (CHECKPOINT_DIR is the finished decoder run, default <scratch>/weights_seg_v2).
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 export CONFIGS=${CONFIGS:-round3}
 export STEPS=${STEPS:-12000}
 export EVAL_AT=${EVAL_AT:-1000,2000,4000,6000,8000,10000}

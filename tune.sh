@@ -40,7 +40,7 @@
 # ============================================================
 
 # --- User-configurable ---
-PROJECT_DIR="/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research"
+PROJECT_DIR="${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
 PYTHON_SCRIPT_NAME="tune.py"
 VENV_NAME=${VENV_NAME:-segEnv}    # the decoder/student sweeps read the segmentation pack; visEnv still works for them
 HF_TOKEN=${HF_TOKEN:-}   # optional -- only used as a download fallback if the packed
@@ -133,7 +133,7 @@ export https_proxy=http://proxy:8888
 export HTTP_PROXY=http://proxy:8888
 export HTTPS_PROXY=http://proxy:8888
 
-ENV_BIN="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin"
+ENV_BIN="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin"
 export PATH="$ENV_BIN:$PATH"
 
 export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:128

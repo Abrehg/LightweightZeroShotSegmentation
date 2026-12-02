@@ -1,4 +1,5 @@
 import os
+SCRATCH_ROOT = os.environ.get("SCRATCH") or os.path.join(os.environ.get("CLUSTER_HOME", ""), "scratch")   # the cluster home comes from .secrets.env (see README)
 import io
 import re
 import json
@@ -48,10 +49,10 @@ SEG_MAX_FRAMES = int(os.environ.get("SEG_MAX_FRAMES", 16))
 # How many neighbouring records to try when one cannot be decoded, before giving up. One bad record in millions should cost one sample, not the job.
 SEG_BAD_RECORD_RETRIES = 5
 
-SA1B_RAW_DIR = os.environ.get("SA1B_RAW_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/sa1b_raw")
-SAV_RAW_DIR = os.environ.get("SAV_RAW_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/sav_raw")
+SA1B_RAW_DIR = os.environ.get("SA1B_RAW_DIR", os.path.join(SCRATCH_ROOT, "sa1b_raw"))
+SAV_RAW_DIR = os.environ.get("SAV_RAW_DIR", os.path.join(SCRATCH_ROOT, "sav_raw"))
 SEG_LOCAL_DEFAULT_DIR = os.environ.get(
-    "SEG_LOCAL_DIR", "/gpfs/u/home/ZSIS/ZSISsrtk/scratch/segmentation"
+    "SEG_LOCAL_DIR", os.path.join(SCRATCH_ROOT, "segmentation")
 )
 
 

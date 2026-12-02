@@ -22,10 +22,12 @@
 # PROJECT_DIR, VENV_NAME.
 
 set -uo pipefail
-SCRATCH=${SCRATCH:-/gpfs/u/home/ZSIS/ZSISsrtk/scratch}
-PROJECT_DIR=${PROJECT_DIR:-/gpfs/u/home/ZSIS/ZSISsrtk/barn/img_research}
+[ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
+: "${CLUSTER_HOME:?CLUSTER_HOME is not set: put it in .secrets.env (see the README) and submit from the project folder, or with ./submit.sh}"
+SCRATCH=${SCRATCH:-$CLUSTER_HOME/scratch}
+PROJECT_DIR=${PROJECT_DIR:-$CLUSTER_HOME/barn/img_research}
 VENV_NAME=${VENV_NAME:-segEnv}
-export PATH="/gpfs/u/home/ZSIS/ZSISsrtk/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
+export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 export SAM_VARIANT=${SAM_VARIANT:-grid28} OMP_NUM_THREADS=4
 cd "$PROJECT_DIR" || exit 1
 mkdir -p logs diagnostics

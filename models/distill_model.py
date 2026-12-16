@@ -285,6 +285,7 @@ class DistilledMemoryStudent(nn.Module):
         # entries, CHANGES.md 7zzn); kd_scale scales the teacher's term for such samples, where it is the only signal.
         distill_loss = self.kd_loss(student_masks, teacher_masks)
         supervised_loss = iou_loss(student_masks, true_masks)
+        self.last_parts = {"kd": distill_loss.detach(), "sup": supervised_loss.detach()}      # read by train.py for the study's loss curves (student_telemetry.py); the loss itself is unchanged
         return self.kd_weight * kd_scale * distill_loss + sup_weight * supervised_loss
     
     def sam3_kd_loss(self, student_masks, sam3_masks):
@@ -294,7 +295,9 @@ class DistilledMemoryStudent(nn.Module):
 
     def compute_sam3_loss(self, student_masks, sam3_masks, true_masks, kd_weight=1.0, sup_weight=1.0):
         """The truth (iou_loss, exactly as for the ablation) + kd_weight x SAM 3's mask term. sup_weight=0 trains on SAM 3's mask alone (an entry whose truth is not trusted)."""
-        return kd_weight * self.sam3_kd_loss(student_masks, sam3_masks) + sup_weight * iou_loss(student_masks, true_masks)
+        kd, sup = self.sam3_kd_loss(student_masks, sam3_masks), iou_loss(student_masks, true_masks)
+        self.last_parts = {"kd": kd.detach(), "sup": sup.detach()}                              # for the study's loss curves, see compute_distill_loss
+        return kd_weight * kd + sup_weight * sup
 
     def load_weights(self, filename):
         if os.path.exists(filename):

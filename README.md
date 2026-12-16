@@ -14,18 +14,20 @@ image ────────────────────────�
                  └─► SAM 3 (image + caption only, never the mask) ─► mask, computed once and stored
 ```
 
-## Current research progress (30 November 2026)
+## Current research progress (13 December 2026)
 
 | Stage | State | Key numbers |
 |---|---|---|
 | CLIP (text + image encoders) | done | 10 epochs on 39.6 M LAION pairs, 30 GPUs; contrastive validation loss 0.4814 |
 | Prior (text embedding → CLIP image-feature grid) | done | 5 epochs, 30 GPUs; validation loss (1 − cosine to the image grid) 0.4437, in-batch retrieval@1 0.80 |
-| Segmentation data (SA-1B) | done | 11,255,988 masks captioned (InstructBLIP flan-T5-XL) and judged (rules + Qwen2.5-7B-Instruct): 7,081,185 training pairs and 1,200 validation pairs pass the quality gates; a further 4,129,737 pairs failed the caption-quality gates (mostly wording such as "a silhouette of …" or a mention of the background, some judged incoherent) but their captions still describe their masks (the decoder reproduces them at ranked IoU 0.54), so they are used as ordinary training pairs |
+| Segmentation data (SA-1B) | done | 11,255,988 masks captioned (InstructBLIP flan-T5-XL) and judged (rules + Qwen2.5-7B-Instruct): 7,081,185 training pairs and 1,200 validation pairs pass the quality gates; a further 4,129,737 pairs failed the caption-quality gates (mostly wording such as "a silhouette of …" or a mention of the background, some judged incoherent) and are currently used as ordinary training pairs. **The captions are not reliable:** in a hand check of 300, 67 % of the kept, 46 % of the judge-rejected and 13 % of the rule-rejected captions were good (about 49 % of all). Fixing them comes before further labelling and training |
 | Teacher decoder (`SAM_VARIANT=grid28`, AdamW, 30 V100 GPUs, one epoch, 8.3 h) | done | **ranked IoU 0.512** on 1,200 validation frames (position prior alone 0.119; wrong caption 0.144; no caption 0.140; wrong image 0.109, so it uses both inputs) |
 | Student phase, run 1 (teacher fine-tune + distilled student + no-teacher ablation, 11.2 M entries) | done, **protocol superseded** | validation loss (truth-only, lower is better): teacher 0.710, distilled student 0.759, ablation 0.795. In this run the distilled student also trained on 4.1 M entries the ablation never learned from, so the gap is not a pure teacher effect |
 | Student evaluation of run 1 (`data/student_eval.py`, 1,200 validation frames, best checkpoints) | done | **ranked IoU: teacher 0.556, distilled student 0.498, ablation 0.468**; paired distilled − ablation +0.031 (95% CI 0.022 to 0.040). The distilled student follows the teacher more closely than the ablation does, including the teacher's *mistakes*: correlation of residuals (prediction − truth) with the teacher's 0.72 vs 0.67 (+0.057, CI 0.049 to 0.065), logit correlation 0.88 vs 0.83. It also depends more on the caption (drop with a wrong caption 0.35 vs 0.33), and its Prior readout predicts the teacher's grid for the right caption far better (1 − cosine 0.057) than for a wrong caption (0.570) or a text-blind average (0.356) |
-| SAM 3 as a frozen, prompt-only teacher | runs on the cluster's V100s; labelling in progress | 1.53 entries/s per GPU in fp32 (fp16 was 2.2× faster in a timing test); a pilot of 600 entries gives a confident mask (score ≥ 0.5) for 39 % of main-pack captions, of which 66 % overlap the dataset mask (IoU ≥ 0.5): SAM 3 often returns a different instance than the one the caption describes |
-| Student phase, run 2 (all models on identical data, SAM 3 student included) | next | every model trains on every entry with its truth mask and differs only in its loss (`STUDENT_REJECTED_AS=shared`, `STUDENT_ARMS=teacher,student,ablation,sam3`) |
+| SAM 3 as a frozen, prompt-only teacher | **labelling done**: all 11,210,922 training entries, no errors, about 24 h on 30 V100 (fp16) | a mask with score ≥ 0.5 for 41 % of main-pack captions, of which 65 % overlap the dataset mask (IoU ≥ 0.5); for 13 % of the rejected-caption entries (52 % of those overlap). Over all entries the SAM 3 student gets a SAM 3 term for about 31 %. SAM 3 often returns a different instance than the one the caption describes. **46.9 % of entries got no mask at all** (nothing above the 0.05 confidence floor); a fill step that keeps SAM 3's top candidate for those passed its 2,000-entry trial, but those masks overlap the dataset mask (IoU ≥ 0.5) for only 27 % (main) and 22 % (rejected); not run in full: these labels will be redone once the captions are fixed. The SAM 3 student is to use SAM 3's masks as they are, right or wrong |
+| Caption fix | DAM-3B tested; shortening step ready to run | DAM-3B (NVIDIA; given the image and the mask) names the masked thing far more often than the first captioner (the assistant's blind rating of 72 masks: 91 % against 44 %; not yet hand-labelled) but writes long sentences. A second, text-only step shortens them: `./submit.sh data/shorten_pilot.sh`, then label `review_dam_short/index.html` |
+| Student phase, run 2 (all models on identical data, SAM 3 student included) | on hold until the captions are fixed | the first full submission stopped at start-up (the label reader exhausted the open-file limit; fixed). Every model trains on every entry with its truth mask and differs only in its loss (`STUDENT_REJECTED_AS=shared`, `STUDENT_ARMS=teacher,student,ablation,sam3`), all in one process so time, GPUs and data are identical |
+| Student study measurements (`student_telemetry.py`, `data/study_report.py`) | two 2-GPU smoke tests passed on the cluster | loss curves (truth, teacher / SAM 3 and Prior-readout terms apart), validation after every save, GPU time and attributed GPU energy per model, parameters, forward FLOPs; its own W&B run. A model's measured time depends on its place in the step (backward 29 ms first, 63 ms second or third), so the students run in every order in turn; with that their times per step are within 3 % of each other |
 
 What the evidence says so far, and what it does not:
 
@@ -95,14 +97,22 @@ Settings that decide what is compared (all documented in the header of `train_se
 | `STUDENT_ARMS` | `teacher,student,ablation` (default), `all` (the same plus the SAM 3 student; `+` also separates names, because `sbatch --export` cannot carry commas in a value), or `sam3` alone (no teacher forward pass; same data and order as the joint job when run on the same number of GPUs) |
 | `STUDENT_REJECTED_AS` | `shared` (default): all entries are ordinary training entries for every model. `distill_only`: the first protocol (only the distilled student learns from the rejected-caption entries) |
 | `STUDENT_KD`, `STUDENT_KD_TEMP`, `STUDENT_PRIOR_WEIGHT` | how the teacher's mask and the Prior grid enter the distilled student's loss (soft-label cross-entropy at T = 2 and readout weight 1 by default) |
-| `STUDENT_SAM3_LABELS`, `STUDENT_SAM3_MIN_SCORE`, `STUDENT_SAM3_KD_WEIGHT` | SAM 3's masks (output of `data/sam3_label.sh`), the confidence below which they are ignored (0.5), and the weight of the binary cross-entropy to them |
+| `STUDENT_SAM3_LABELS`, `STUDENT_SAM3_MIN_SCORE`, `STUDENT_SAM3_KD_WEIGHT` | SAM 3's masks (output of `data/sam3_label.sh`), the confidence below which they are ignored (default 0: every mask is used), and the weight of the binary cross-entropy to them |
 | `DECODER_DIR` | where the finished decoder is read from, so a new student run can use a fresh `CHECKPOINT_DIR` |
+| `STUDY_METRICS`, `STUDY_NAME`, `STUDY_LOG_EVERY`, `STUDY_PROFILE_EVERY` | the student study's measurements (on by default for a student-only job); the name of its W&B run (default `student-study-<jobid>`; the same name in a continuation job resumes that run, a new trial needs a new name); steps per logged interval (100); every n-th step is timed with CUDA events (25) |
+
+**Student study** (what the paper's tables and curves come from). A job whose only stage is `student` trains every model in one process on the same batches and records, to its own W&B run (group `student-study`) and to `<CHECKPOINT_DIR>/study/metrics_job<jobid>.jsonl` (which survives a failed upload): per-model training loss with the truth term and the teacher / SAM 3 term apart, the Prior-readout loss, gradient norms and learning rates; validation after every save (loss, ranked IoU, IoU at logit 0, and for each student how closely it follows the teacher: correlation of logits and of residuals, mean absolute probability difference); GPU time per model and step; GPU energy and power; parameters and forward FLOPs; throughput, GPU memory, utilisation, temperature. `python data/study_report.py --dir <CHECKPOINT_DIR>/study` turns the files into `summary.md`, CSVs and figures.
+
+Read the energy figures with their limits in mind: they are the GPU boards' own energy counter summed over all GPUs (not CPUs, memory, network or cooling), and the split per model is an **attribution**, because the models share the GPUs and NVML cannot say which model drew which watt. Each interval's energy is divided in proportion to the share of wall-clock time each model's measured time occupies (the elapsed time on the GPU stream, including gaps in which the GPU waits for the CPU), which assumes similar power whichever model runs. The students run in every order in turn, so no model benefits from its place in the sequence. The teacher's forward pass is its own line (it serves the teacher's training and the distilled student's signal), and SAM 3's own cost is not included: its masks come from a separate labelling job.
 
 **SAM 3 masks** (prompt-only: image and caption, never the dataset's mask):
 
 ```bash
 sbatch data/sam3_env.sh                                  # builds sam3Env and runs every check, including a 600-entry pilot
 sbatch --nodes=5 --time=48:00:00 --export=ALL,SEG_DIR=$SCRATCH/segmentation,OUT=$SCRATCH/sam3_labels,DTYPE=fp16 data/sam3_label.sh
+# a mask for EVERY entry: copy those, and keep SAM 3's top candidate (whatever its score) where there was none -> $SCRATCH/sam3_labels_full;
+# train with STUDENT_SAM3_LABELS=$SCRATCH/sam3_labels_full STUDENT_SAM3_MIN_SCORE=0
+sbatch --nodes=5 --time=48:00:00 --export=ALL,SEG_DIR=$SCRATCH/segmentation,FILL_FROM=$SCRATCH/sam3_labels,DTYPE=fp16 data/sam3_label.sh
 ```
 
 **Evaluation**
@@ -110,6 +120,7 @@ sbatch --nodes=5 --time=48:00:00 --export=ALL,SEG_DIR=$SCRATCH/segmentation,OUT=
 ```bash
 sbatch data/student_eval.sh                              # quality, following the teacher, use of the text, Prior readout (1 GPU, ~10 min)
 sbatch data/diagnose_decoder.sh                          # the decoder against trivial baselines, wrong text, wrong image
+python data/study_report.py --dir $SCRATCH/weights_seg_v3/study   # tables, CSVs and figures from a student run's measurements (CPU, seconds)
 ```
 
 ## License

@@ -22,6 +22,9 @@
 #   sbatch --export=ALL,SEG_DIR=<scratch>/segmentation,OUT=<scratch>/sam3_labels_test,MAIN_COUNT=20000,REJECTED_COUNT=20000 data/sam3_label.sh        # the 40,000-entry pilot, same entries as before
 #   SHARDS=0,4 LIMIT=300 (a trial: only these shard numbers, at most 300 entries of each; such shards are PARTIAL and redone by a full run into the same OUT)
 # The selection of entries is written to OUT/label_plan.json; another selection into the same OUT is refused.
+# A MASK FOR EVERY ENTRY (CHANGES.md 7zzzj): FILL_FROM=<finished labels> writes a complete copy to OUT (default <scratch>/sam3_labels_full): entries that have a mask are copied, for the others SAM 3 is run
+# again and its top candidate is kept whatever its score (marked `forced`). Give the same SEG_DIR / counts / SHARD_SIZE as the labels being completed. LIMIT_NEW=1000 SHARDS=300+1800: a trial on 2,000
+# of the missing ones (sbatch --export cannot carry a comma: SHARDS takes + between numbers). Then train with STUDENT_SAM3_LABELS=<OUT> STUDENT_SAM3_MIN_SCORE=0.
 #
 # Tunables (env): INPUT (default <scratch>/sam3_input_pilot; ignored when SEG_DIR is set), SEG_DIR, MAIN_COUNT / REJECTED_COUNT (default 0 = all), SHARD_SIZE (default 5000), SHARDS, LIMIT,
 # OUT (default <scratch>/sam3_labels_pilot, or <scratch>/sam3_labels with SEG_DIR), SAM3_CKPT (default <scratch>/models/sam3/sam3.pt), DTYPE (auto = fp32 on a V100; fp16 only
@@ -37,7 +40,10 @@ VENV_NAME=${VENV_NAME:-sam3Env}
 export PATH="$CLUSTER_HOME/barn/miniconda3/envs/$VENV_NAME/bin:$PATH"
 SEG_DIR=${SEG_DIR:-}
 INPUT=${INPUT:-$SCRATCH/sam3_input_pilot}
-if [ -n "$SEG_DIR" ]; then OUT=${OUT:-$SCRATCH/sam3_labels}; else OUT=${OUT:-$SCRATCH/sam3_labels_pilot}; fi
+FILL_FROM=${FILL_FROM:-}
+SHARDS=${SHARDS:-}; SHARDS=${SHARDS//+/,}
+if [ -n "$FILL_FROM" ]; then OUT=${OUT:-$SCRATCH/sam3_labels_full}; elif [ -n "$SEG_DIR" ]; then OUT=${OUT:-$SCRATCH/sam3_labels}; else OUT=${OUT:-$SCRATCH/sam3_labels_pilot}; fi
+[ -z "$FILL_FROM" ] || [ -f "$FILL_FROM/label_plan.json" ] || { echo "Error: FILL_FROM=$FILL_FROM has no label_plan.json"; exit 1; }
 MAIN_COUNT=${MAIN_COUNT:-0}
 REJECTED_COUNT=${REJECTED_COUNT:-0}
 SHARD_SIZE=${SHARD_SIZE:-5000}
@@ -70,15 +76,22 @@ TOTAL=$((NNODES * GPUS_PER_NODE))
 LOGBASE="logs/sam3-label-slurm-${SLURM_JOB_ID:-local}"
 DEVS=()
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then IFS=',' read -ra DEVS <<< "$CUDA_VISIBLE_DEVICES"; else for ((i = 0; i < GPUS_PER_NODE; i++)); do DEVS+=("$i"); done; fi
-echo "=== $(date) ${SEG_DIR:-$INPUT} -> $OUT: $NNODES node(s) x $GPUS_PER_NODE GPU(s) = $TOTAL worker(s), backend $BACKEND, dtype $DTYPE, ${SEG_DIR:+direct from the training packs, shard size $SHARD_SIZE}${SEG_DIR:-$(ls -d "$INPUT"/shard_* | wc -l) shards} ==="
+echo "=== $(date) ${SEG_DIR:-$INPUT} -> $OUT: $NNODES node(s) x $GPUS_PER_NODE GPU(s) = $TOTAL worker(s), backend $BACKEND, dtype $DTYPE, $([ -n "$SEG_DIR" ] && echo "direct from the training packs, shard size $SHARD_SIZE" || echo "$(ls -d "$INPUT"/shard_* | wc -l) shards") ==="
 node_workers() {
     local rank=${SLURM_NODEID:-0} pids=() args=() i w rc=0
+    # One device per worker, or nothing starts: a worker without a device dies at once while the others run on, and the job then crawls to its time limit with most GPUs idle (job 4967623).
+    if [ "${#DEVS[@]}" -lt "$GPUS_PER_NODE" ]; then
+        echo "Error: node $rank has ${#DEVS[@]} usable device id(s) (${DEVS[*]:-none}) for $GPUS_PER_NODE workers (CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES:-}')" >&2
+        return 1
+    fi
     for ((i = 0; i < GPUS_PER_NODE; i++)); do
         w=$((rank * GPUS_PER_NODE + i))
         args=(label --backend "$BACKEND" --out "$OUT" --worker "$w" --workers "$TOTAL" --dtype "$DTYPE" --confidence "$CONFIDENCE")
         if [ -n "$SEG_DIR" ]; then args+=(--seg-dir "$SEG_DIR" --main-count "$MAIN_COUNT" --rejected-count "$REJECTED_COUNT" --shard-size "$SHARD_SIZE"); else args+=(--input "$INPUT"); fi
         [ -n "${SHARDS:-}" ] && args+=(--shards "$SHARDS")
         [ -n "${LIMIT:-}" ] && args+=(--limit "$LIMIT")
+        [ -n "${FILL_FROM:-}" ] && args+=(--fill-from "$FILL_FROM")
+        [ -n "${LIMIT_NEW:-}" ] && args+=(--limit-new "$LIMIT_NEW")
         if [ "$BACKEND" = sam3 ]; then args+=(--device cuda --checkpoint "$CKPT"); else args+=(--device cpu); fi
         CUDA_VISIBLE_DEVICES=${DEVS[$i]} python data/sam3_labels.py "${args[@]}" > "$LOGBASE.worker$w.log" 2>&1 &
         pids+=($!)
@@ -87,11 +100,11 @@ node_workers() {
     return $rc
 }
 export -f node_workers
-export INPUT SEG_DIR MAIN_COUNT REJECTED_COUNT SHARD_SIZE SHARDS LIMIT OUT CKPT DTYPE CONFIDENCE BACKEND GPUS_PER_NODE TOTAL LOGBASE PROJECT_DIR
-export DEVS_STR="${DEVS[*]}"
+export INPUT SEG_DIR MAIN_COUNT REJECTED_COUNT SHARD_SIZE SHARDS LIMIT LIMIT_NEW FILL_FROM OUT CKPT DTYPE CONFIDENCE BACKEND GPUS_PER_NODE TOTAL LOGBASE PROJECT_DIR
+export DEVS_CSV="$(IFS=,; echo "${DEVS[*]}")"
 
 if command -v srun >/dev/null 2>&1 && [ -n "${SLURM_JOB_ID:-}" ]; then
-    srun --ntasks="$NNODES" --ntasks-per-node=1 bash -c 'cd "$PROJECT_DIR"; read -ra DEVS <<< "${CUDA_VISIBLE_DEVICES:-${DEVS_STR}}"; node_workers'
+    srun --ntasks="$NNODES" --ntasks-per-node=1 bash -c 'cd "$PROJECT_DIR"; IFS=, read -ra DEVS <<< "${CUDA_VISIBLE_DEVICES:-$DEVS_CSV}"; node_workers'
 else
     node_workers
 fi

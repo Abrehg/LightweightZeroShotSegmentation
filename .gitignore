@@ -28,6 +28,7 @@ benchmarks/
 review/
 review_v2/
 review_v3/
+review_dam*/
 # retired code and old notes moved out of the tree: kept locally, not published (everything in it except two files is also in git history)
 archive/
 

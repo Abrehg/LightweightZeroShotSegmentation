@@ -112,6 +112,16 @@ class PackedRecords:
         a, b = int(self._offsets[idx]), int(self._offsets[idx + 1])
         return json.loads(zlib.decompress(self._mm[a:b]))
 
+    def read_once(self, idx):
+        """Record idx with its own open and close: nothing stays open afterwards. For packs that exist in great numbers (the SAM 3 labels: 2,243 shards): a kept handle and memory map for each
+        exhaust the process's open-file limit (jobs 4970910 and 4970911 died so, at start-up)."""
+        if not 0 <= idx < self._n:
+            raise IndexError(idx)
+        a, b = int(self._offsets[idx]), int(self._offsets[idx + 1])
+        with open(self.bin_path, "rb") as f:
+            f.seek(a)
+            return json.loads(zlib.decompress(f.read(b - a)))
+
     def __iter__(self):
         for i in range(self._n):
             yield self[i]
@@ -169,7 +179,7 @@ class Sam3Overlay:
     shard a pack of {key: [part, local index], mask: base64 PNG or None, score, n, iou_gt} and keys.npy; a key names the entry of the training chain it was made for (part 0 the main pack, 1 to 30 the
     parts of the rejected entries; local = the index inside that part, before any thinning). The record is returned as the dataset expects SAM 3 masks: `sam3_masks = [[{"mask", "iou"}]]` for slot 0, or
     [None] when the entry has no label, SAM 3 found nothing, or its score is below `min_score` (the SAM3 student then gets no SAM 3 term for it and trains on the truth alone, like the ablation).
-    Only shards with a DONE marker are read (a PARTIAL shard is ignored). Picklable (each pack opens its own memory map lazily, once per process)."""
+    Only shards with a DONE marker are read (a PARTIAL shard is ignored). Picklable. A label is read with its own open and close (PackedRecords.read_once): there are thousands of shards, so none is kept open."""
 
     def __init__(self, base, label_root, min_score=0.0):
         import glob
@@ -211,7 +221,7 @@ class Sam3Overlay:
         key = self._key(idx)
         pos = int(np.searchsorted(self.keys, key))
         if pos < len(self.keys) and int(self.keys[pos]) == key:
-            return self.shards[int(self.shard_ids[pos])][int(self.rows[pos])]
+            return self.shards[int(self.shard_ids[pos])].read_once(int(self.rows[pos]))
         return None
 
     def __getitem__(self, idx):

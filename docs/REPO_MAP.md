@@ -11,6 +11,7 @@ not in this repository. Most `.sh` files are sbatch launchers whose header expla
 | `train_seg.sh` | sbatch launcher for the decoder and student phases (5 nodes × 6 V100, `segEnv`). `SMOKE=1` = a 40-step test. The header documents `STUDENT_ARMS`, `STUDENT_REJECTED_AS`, the SAM 3 settings, `DECODER_DIR`. |
 | `train.sh` | The launcher that trained CLIP and the Prior (`visEnv`). Credentials come from `.secrets.env`. |
 | `tune.py`, `tune.sh` | Optuna sweeps; only the `decoder` and `student` phases are still of use. |
+| `student_telemetry.py` | The student study's measurements (CHANGES.md 7zzzf): NVML energy and power through ctypes, CUDA-event timing per model and step, the attribution of energy to models, loss and validation records to W&B and `<CHECKPOINT_DIR>/study/metrics_job<id>.jsonl`. `train.py`'s student loop calls it; `STUDY_METRICS=0` makes every call a no-op. |
 | `wandb_safe.py` | `wandb.init` that survives the server answering a schema probe with null (falls back to offline, then disabled). |
 | `models/` | `clip_model.py`, `prior_model.py` (finished stages), `SAM_model.py` (the teacher decoder; `SAM_VARIANT` = `legacy` / `grid` / `grid28`; `make_optimizer`), `distill_model.py` (the student, its padding mask, the Prior readout head and the losses). |
 | `assets/clip_tokenizer/` | Local copy of the CLIP tokenizer. |
@@ -27,6 +28,7 @@ not in this repository. Most `.sh` files are sbatch launchers whose header expla
 | 3 Caption | `caption_segmentation.py/.sh` (also the shared streaming code and the per-shard lock), `restyle_captions.py/.sh`, `bench_captioner.py/.sh` |
 | 4 Judge | `caption_rules.py` (wording and coherence rules), `caption_judge.py` (the LLM judge), `judge_captions.py/.sh` (one shard per run) |
 | 4b Recaption (evaluated, not used for the final dataset) | `context_captioner.py` (Qwen2-VL: caption a region alone or with context, check a caption against a region), `fetch_vlm.py/.sh`, `recaption_rejected.py/.sh`, `recaption_pilot.sh` |
+| 4c Caption fix (in progress) | `dam_captioner.py` (DAM-3B: a region captioner given the image and the mask), `fetch_dam.py`, `dam_pilot.sh` (fetch, self-test and caption the 300 reviewed masks: `recaption_rejected.py pilot --backend dam`), `shorten_captions.py` + `shorten_pilot.sh` (a text-only model turns DAM's sentences into short labels and writes the page to label them) |
 | 5 Human labels | `judge_review.py` (sample, a labeling page with caption editing, scoring, corrections), `review_sample.sh`, `caption_stats.py` |
 | 6 Pack | `finalize_parallel.sh` (the run: per-shard `finalize_segmentation.py` with thresholds and tokenizing, then `merge_packs.py`), `finalize_segmentation.sh` (single process, small packs), `segmentation_pack.py` (the memory-mapped record store, `ChainedRecords`, `Sam3Overlay`), `verify_pack.sh`, `verify_segmentation_dataset.py` |
 | 6b The rejected entries | `rejected_pack.sh` (the 4.13 M entries whose caption failed the quality gates, with their original captions, tokenized; 30 parts, not merged) |
@@ -43,6 +45,7 @@ not in this repository. Most `.sh` files are sbatch launchers whose header expla
 | `decoder_probe.py` + `decoder_probe.sh`, `decoder_scaling_probe.sh`, `caption_noise_probe.sh` | Short runs on the real data: decoder design and optimizer (`legacy` vs `grid` / `grid28`, Adam vs AdamW), more steps vs more unique samples, how much wrong captions cost. |
 | `student_probe.py` + `student_probe.sh`, `student_probe_round2.sh`, `student_probe_round3.sh` | The student's optimizer and learning rate, and whether the teacher influences the student (padding mask, Prior readout, soft-label mask term, with the strength and direction of the teacher's gradient). |
 | `coverage_check.py/.sh` | Does the decoder cover the masks the first captioner rejected? Scored on 300 hand-labelled masks with gold, original and wrong captions. |
+| `study_report.py` | Tables (`summary.md`), CSVs and figures from the student phase's study files: final validation quality, cost per model (parameters, FLOPs, GPU time, attributed GPU energy), the cost of the teacher's signal. |
 | `student_eval.py/.sh` | Is the distilled student's teacher influence real? Paired quality differences, agreement with the teacher beyond the truth (shared errors), use of the text, Prior-readout fidelity, on the 1,200 validation frames. |
 
 ### SAM 3 as a frozen, prompt-only teacher

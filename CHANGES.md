@@ -1394,3 +1394,151 @@ All three jobs finished with exit code 0 and empty error logs (coverage: 32 s of
 
 **Requested:** put the supercomputer file path in `.secrets.env` (like the address), before the commit. **Done:** a `CLUSTER_HOME="..."` line was appended to `.secrets.env` (the account's home folder; nothing else in the file was read or changed). `load_secrets.sh` reads it, and now looks for `.secrets.env` in `$PROJECT_DIR`, `$SLURM_SUBMIT_DIR` (where the job was submitted), the current folder, then next to itself. The 35 shell scripts that hard-coded the account's cluster home path now use `$CLUSTER_HOME` (SCRATCH = `$CLUSTER_HOME/scratch`, PROJECT_DIR = `$CLUSTER_HOME/barn/img_research`, CONDA_ROOT = `$CLUSTER_HOME/barn/miniconda3`, all still overridable by environment variables); 33 of them begin with a two-line bootstrap that loads the secrets file and stops with a clear message if `CLUSTER_HOME` is unset (the other two, `train.sh` and `tune.sh`, load it in their credential block; both used a hard-coded `PROJECT_DIR`, which now defaults to the submit folder). `./submit.sh` exports `PROJECT_DIR` (its own folder) so the jobs find the file whatever the working directory. 12 Python files take their default folders from `SCRATCH_ROOT = $SCRATCH or $CLUSTER_HOME/scratch` (unset: a relative `scratch/...`, which fails visibly). `README.md` says how the paths are derived and `CHANGES.md` (4 lines) no longer contains the path. No tracked file contains the account's cluster path any more. **Behaviour change:** a job must be submitted from the project folder or with `./submit.sh` (plain `sbatch` from the project folder works); from another folder it stops at the bootstrap message.
 **Tested:** a sandbox run of all 35 rewritten scripts with a dummy `.secrets.env` and fake `python`/`sbatch`/`srun`: none reports an unset `CLUSTER_HOME`, an unbound variable or a syntax error; without it the bootstrap message appears; the resolved arguments of `student_eval.sh` are `$CLUSTER_HOME/scratch/weights_seg_v2` and `.../segmentation`; `submit.sh` from another folder exports `PROJECT_DIR`; all 40 shell scripts and 40 Python files parse; the 12 rewritten Python files print the same `--help` as their pre-change copies; `data.segmentation` resolves `$CLUSTER_HOME/scratch/segmentation` with the variable set. The CPU fixture of the student phase could not be rerun: the macOS temp cleaner had emptied its files and stubs (rebuilt the stubs; the fixture packs are gone), so the training code was last run on 30 Nov, before this change, which touches only default path strings. Not tested: a real job.
+
+## 7zzzf. The student study: measurements for the paper (9 Dec 2026)
+
+**Requested:** check the label chain (check=4964261, label=4964262,4964263); add to the student phase whatever metrics the paper needs (energy per student, loss curves, more), logged to W&B under a trial name unlike the other runs, with all students trained at the same time so that elapsed time and the other factors are held constant.
+
+**The three jobs.** Only 4964261 ran: it started at 09:00:59 on 8 Dec and ended ten seconds later with `slurmstepd: error: Prolog hung on node dcs110` and `srun: Unable to confirm allocation ... Socket timed out`; no label shard was written. 4964262 and 4964263 never started (no logs: the dependency cancelled them). A node fault, not the code. The check job has still never completed, so fp16 on real entries is still unverified. Resubmit with `--exclude=dcs110`.
+
+**Built.**
+- `student_telemetry.py` (new, about 450 lines): GPU energy and power through NVML with ctypes (the board's energy counter, else an integral of the power readings), CUDA-event timing of each model's forward, backward and optimizer step on every STUDY_PROFILE_EVERY-th step, the attribution of the interval's energy to models by their share of measured GPU time, loss and validation records to W&B and to `<CHECKPOINT_DIR>/study/metrics_job<jobid>.jsonl`, a check that every rank measures a different physical GPU (NVML UUIDs; a warning if not), parameter counts and forward FLOPs (torch profiler: matmul and convolution only, a lower bound).
+- `train.py`: hooks in `train_student` (segment timers around every forward, loss, backward and optimizer step; the loss components per step; gradient norms; data-wait time; validation extras: ranked IoU, IoU at 0, and for each student the correlation of logits and of residuals and the mean absolute probability difference to the teacher, all in the same pass and the same all-reduce as the validation losses). New settings STUDY_METRICS (default 1), STUDY_NAME, STUDY_LOG_EVERY (100), STUDY_PROFILE_EVERY (25); WANDB_PROJECT_NAME now readable from the environment. A job whose only stage is `student` is its own W&B run, `student-study-<jobid>` (or STUDY_NAME, which also sets the run id with resume=allow so a continuation job continues the run), group `student-study`, with tags and a note.
+- `models/distill_model.py`: `compute_distill_loss` and `compute_sam3_loss` store their two terms in `last_parts` (detached); the returned losses are unchanged. `_step_or_skip` records the pre-clip gradient norm.
+- `data/study_report.py` (new): `summary.md` (setup, final validation, training loss by term, cost per model, energy by owner, the cost of the teacher's signal), `train_curves.csv`, `val_curves.csv`, four figures (matplotlib optional). Joins the files of continuation jobs and skips a cut last line.
+- `train_seg.sh` documents the knobs and prints them at the top of the log; README (progress table, settings, the energy caveats) and `docs/REPO_MAP.md` updated.
+
+**Design points that matter.** (1) All collectives sit at the same step on every rank: the interval flush triggers on the step index, `end_step` is called on every iteration including a skipped None batch, and the final partial interval is flushed by `finish()` on every rank. (2) Energy per model is an attribution, not a measurement (models share the GPU); GPU boards only; the teacher's forward pass is its own bucket because it serves both the teacher's training and the distilled student's signal. (3) SAM 3's own cost is not included (its masks come from the separate labelling job). (4) The W&B x-axis (`train/step`) is defined only for the study's own namespaces, so the old `student_phase_*` keys keep their default step. (5) `STUDY_METRICS=0` makes every hook a no-op (verified: no study folder is written).
+
+**Tested (laptop, torch 2.6, CPU, gloo, 2 processes; the real student phase on a rebuilt tiny fixture).**
+- Telemetry unit tests: fake NVML counter and integrated power, index mapping, attribution sums to the total (also when the measured time exceeds the interval), segment timer, W&B/JSONL record types; a 2-process reduction test (losses average over ranks, energy sums over ranks, flush steps [2, 5, 6] for log_every 3 and 7 steps).
+- Real phase, 3 models: completed; records at the expected steps (flushes 3, 7, 11; validation 5, 10, 11); FLOPs per frame forward: teacher incl. frozen encoders 11.44 G, each student 1.21 G; no energy keys on a machine without NVML (the config says so; nothing is written to the W&B summary).
+- Real phase, 4 models with a SAM 3 label fixture (32 entries, 14 without a mask, 1 below the threshold): the SAM 3 student's truth term and SAM 3 term logged apart, the fraction of frames with a mask logged, its timing and validation metrics present; W&B received name `student-study-<id>`, group, tags.
+- Resume into epoch 2 with STUDY_NAME: global steps continue (job 2 records at 15, 17, 19, 22, 23), W&B init has id and resume=allow, the report joins both jobs.
+- Report on the fixture's file and on a synthetic file with known energy figures (two jobs, one with a cut last line): the totals, shares and the teacher-signal arithmetic agree with a hand calculation.
+- **Does it change the training? Not bit-identical, and the fixture is not deterministic.** The original code run twice gives different numbers (max difference over the printed losses 0.0005 to 0.0024 between 4 original runs, threads pinned). Study ON against the original (3 runs vs 4): median of the max differences 0.0017 against 0.0015 among the originals, largest 0.0037 against 0.0024; final validation losses agree to within 0.0004. Study OFF tracks the original exactly until step 9, like the originals among themselves. The first 4 steps of study ON are identical to the original in the printed digits (a shifted random-number stream would show at once), and the only added computation that runs a model, the FLOP count, is in eval mode without gradients. My reading is rounding noise amplified by this tiny chaotic fixture; with these sample sizes a very small real effect cannot be excluded.
+
+**Not verified (needs the cluster).** That NVML's energy counter works there (the driver is 460.91.03 on V100; the counter exists from Volta on, but it has not been read in a job), that torch's device numbers map to the right NVML indices under Slurm's GPU isolation (the UUID check will say), the real overhead of the study (every 25th step adds a synchronisation; the flush adds two small all-reduces per 100 steps), the W&B upload itself (the stub recorded the calls), and the real speed.
+
+**Not done.** `STUDENT_ARMS=sam3` (the SAM 3 student alone) has no study hooks; the study is for the joint phase, which is the comparison asked for. SAM 3's labelling energy is not measured.
+
+**Found on the way.** The real pack has image records only (CHANGES.md: SA-V was not in the pool), so `data/sam3_labels.py`, which reads `rec["masks"][0]`, never meets a video record on the cluster; the tiny test fixture mixes both kinds.
+
+**Files:** new `student_telemetry.py`, `data/study_report.py`; changed `train.py`, `models/distill_model.py`, `train_seg.sh`, `README.md`, `docs/REPO_MAP.md`. Backups of the previous versions of the changed files: the session scratchpad `backup_7zzzf/` (a temporary folder: copy it if you want it kept).
+
+## 7zzzg. Correction: this cluster refuses `--exclude` (9 Dec 2026)
+
+7zzzf told you to resubmit with `--exclude=dcs110`. `sbatch` on this cluster answers `Explicit node include/exclude disallowed` and refuses the job, so the flag must not be used; none of the repo's scripts contains it (the `srun -w "$MASTER_ADDR"` inside `train.sh` and `train_seg.sh` is a step within an existing allocation and has worked in earlier jobs). The commands were reissued without it. A node fault like the one that killed 4964261 cannot be steered around: resubmit (the label job skips finished shards), and report the node to the cluster's support. Nothing else changed.
+
+## 7zzzh. First label job ran on 5 of 30 GPUs (launcher bug); first cluster study; order effect on the timing (11 Dec 2026)
+
+**The jobs.** 4967621 (study smoke test, 2 GPUs) and 4967622 (fp16 check) succeeded. 4967623, the first full labelling job of the chain, was still running with 25 of its 30 workers dead.
+
+**fp16 check (4967622, 300 real main-pack entries, 4.14 entries/s).** SAM 3 found something for 68 %; score >= 0.5 for 40 % (fp32 pilot 39 %), median IoU with the dataset mask 0.94 (0.95), IoU >= 0.5 for 63 % (66 %). fp16 agrees with fp32.
+
+**4967623: 25 workers "No CUDA GPUs are available".** My bug in `data/sam3_label.sh`: inside the `srun` step, `read -ra DEVS <<< "$CUDA_VISIBLE_DEVICES"` had no comma delimiter, so `0,1,2,3,4,5` was ONE element: worker 0 of each node got all six devices (and used the first), workers 1 to 5 got an empty string. The 1-GPU check could not exercise it, and the earlier dry runs did not set a comma list. 296 of 2,243 shards were finished (4.26 entries/s per GPU, 0 errors) when found. Fixed: split on commas; a node with fewer device ids than workers now fails in seconds instead of running on; the header line no longer prints the folder twice. Tested with a simulated allocation (fake `srun` and `python`): old script reproduces the failure; fixed script gives devices 0 to 5, also with the variable unset and with 2 GPUs, and stops before starting any worker when only 1 device is visible. **The pending jobs of the chain hold a copy of the old script** (Slurm copies it at submission): cancel and resubmit them.
+
+**The study on the cluster (4967621).** NVML energy counter readable, 2 distinct GPUs, 88 W per GPU on average, 64 % utilisation, 2.84 steps/s with 3 models; FLOPs per frame: teacher incl. frozen encoders 93.3 G, student and ablation 2.11 G. The 40-step quality numbers mean nothing (untrained students).
+
+**An order effect in the timing.** In every steady interval the ablation's backward took about 65 ms against the distilled student's 32 to 35 ms, with nearly equal forward and optimizer times, although the two share the architecture and the distilled student's loss has strictly more terms. The likeliest cause is that the ablation always ran last; that is a hypothesis, not shown. As it was, the baseline would have been reported as costing more than the distilled student. Now: while the study is on, `train.py` (`_student_order`) runs the students (forward, backward, optimizer step) in every permutation in turn, one per profiled block, as a function of the global step so that all ranks agree; the backward time by position is recorded (`perf/bwd_ms_at_position_N`) and shown in the report, which will show how large the effect is; the profiled step is now the LAST of each block, so the warm-up step is never timed. With the study off the order is fixed as before. The change alters which dropout numbers each student draws, not what is computed. Tested: the order function gives every model every position and every predecessor equally often on the profiled steps (periods 2, 5, 6, 25); telemetry unit tests (updated for the new `take()`); the four-model phase on the CPU fixture with 2 processes, study on and off (no hang; no position effect on a CPU, which cannot test the GPU case). Also reworded: the per-model "GPU time" is elapsed time on the GPU stream and includes waits for the CPU.
+
+**Estimates, not measured.** Labelling what is left with 30 GPUs: about 24 h (the workers whose shards are mostly done finish early). Four-model training: about 43 h on 30 GPUs, from run 1's 3.18 steps/s with three models plus about 100 ms for the SAM 3 student.
+
+## 7zzzi. Both four-model training jobs stopped at start-up: the label reader ran out of file handles (13 Dec 2026)
+
+**Jobs.** 4970908 labelled everything (2,243 shards, 11,210,922 entries, 0 errors, 4.27 entries/s per GPU; main pack: score >= 0.5 for 41 %, median IoU with the dataset mask 0.94, IoU >= 0.5 for 65 %; rejected-caption entries: 13 %, 0.58, 52 %). 4970909 had nothing left to do. 4970910 and 4970911 both ended within minutes with `OSError: [Errno 24] Too many open files: .../sam3_labels/shard_NNNN/pack/train.bin`, in `Sam3Overlay.coverage` -> `label` -> `PackedRecords._open`. 4970912 (the second smoke test) had passed: backward 29 ms for the student that goes first, 63 ms second and third; with rotation distilled 104, ablation 103, SAM 3 101 ms per step.
+
+**Cause: my bug.** `Sam3Overlay` kept a file handle and a memory map per label shard (two descriptors each, never closed). The 2,000-entry coverage check at start-up touches about 1,300 of the 2,243 shards; the data-loader processes would have reached the limit too. Both smoke tests had about 300 shards or fewer, below the limit, and I never tested the reader at the full shard count.
+
+**Fix.** `PackedRecords.read_once` (open, seek, read, close) and `Sam3Overlay.label` uses it: no label file stays open. `train_seg.sh` also raises the soft open-file limit to the hard one and writes both to the log.
+
+**Tested.** 2,243 synthetic shards: the old code fails at a limit of 1,024 with the same error; the new code keeps 4 files open at limits of 1,024 and 64, and every record returned matches its key. On the REAL labels (read-only, over the mount, limit 256): every one of the 11,210,922 entries of the training chain has exactly one label; 60 of 60 entries (30 main, 30 rejected) give, between the label's mask and the mask of the record the trainer pairs it with, the IoU the labeller stored (so the pairing is right); 10 samples load through `SegmentationDataset`. Not tested: the whole training job at full scale, which is why the resubmission starts with a 2-GPU smoke test on the full data (rejected parts and all labels) that the training depends on.
+
+The failed jobs left `weights_seg_v3` empty. No labels need to be redone. Use a new STUDY_NAME (`student-study-4way-2`): the failed jobs already created the W&B run `student-study-4way-1`.
+
+## 7zzzj. A SAM 3 mask for every image/caption pair (13 Dec 2026)
+
+**Asked:** the point of the SAM 3 arm is that SAM 3 makes a mask for every input pair and the student learns from it; confirm, then change the labelling and give a 2,000-pair test.
+
+**It was not so.** SAM 3 ran on all 11,210,922 pairs, but: 5,254,863 (46.9 %) got no mask (no instance above the 0.05 floor the labeller used; main captions 35 %, rejected 68 %); 2,535,865 (22.6 %) got a mask with score < 0.5, which training ignored; 3,420,194 (30.5 %) gave the SAM 3 student a SAM 3 term. Elsewhere it trained on the dataset's mask alone, like the ablation. Both cut-offs were my choices and I had not put them to you as a decision. The mask is a training target in the loss, not an input of the student.
+
+**Changed (labelling only; no training code).** `data/sam3_labels.py label --fill-from <labels>`: writes a complete copy to `--out`; an entry with a mask is copied as it is, for the others SAM 3 is asked again and its TOP-RANKED candidate is kept whatever its score (`predict_top`: the model's output is cut to the query with the highest logit before the processor's filter, and the threshold lifted for that call, so one mask is enlarged, not all). Marked `forced`, `blank` when the mask is empty, n = 0. It refuses a source with other settings, other keys or an unfinished shard, and `--out` equal to the source. `--limit-new` for a trial. `report` shows the forced masks apart (blank share, IoU with the dataset's mask) and a row for score >= 0. `data/sam3_label.sh`: FILL_FROM, LIMIT_NEW, `+` in SHARDS (sbatch cannot carry a comma), default OUT `sam3_labels_full`. The existing labels are untouched.
+
+**Tested.** Mock backend on a small fixture with a main pack and two rejected parts: 57 entries copied byte for byte, 24 forced exactly where there was no mask, keys equal; the trainer's reader sees a mask for 81 of 81 (57 before); trial limit, resume and the three refusals behave; the job script runs end to end with a fake srun. The hook against a stand-in copying SAM 3's filtering lines: the best query is returned, one mask is enlarged, normal labelling is unchanged afterwards. **Not tested against the real SAM 3:** that is what the 2,000-pair trial on the cluster does.
+
+**Cost, estimated.** The fill is about 12 h on 30 V100 (5.25 M entries at 4.27/s per GPU). Then train with `STUDENT_SAM3_LABELS=.../sam3_labels_full STUDENT_SAM3_MIN_SCORE=0` (every mask used, including the 0.05 to 0.5 ones already stored).
+
+**Open.** The forced masks are SAM 3's weakest guesses: judge them on the trial before the full fill. The stored masks are hard 0/1; the distilled student gets the teacher's soft probabilities. Matching that would need all entries relabelled.
+
+## 7zzzk. Results of the fill trial (job 4975793) and the smoke test (job 4975794) (13 Dec 2026)
+
+**Fill trial.** 2,000 forced entries (1,000 main from shard 300, 1,000 rejected from shard 1800), 0 errors, no blank masks, 4.22 entries/s. Checked on the stored files: every forced entry had no mask before, forced scores are at or below the 0.05 floor (median 0.0028 main, 0.0021 rejected), the other 2,245 entries are identical to the originals. The first real run of the top-candidate hook behaves as intended.
+
+**The forced masks mostly disagree with the dataset's mask.** IoU >= 0.5: main 27 % (masks already stored with score 0.05 to 0.5: about 49 %; score >= 0.5: 65 %), rejected 22 % (36 %; 51 %). Median IoU 0.03 and 0.00. In 12 examples looked at by eye (6 per source), 9 captions do not describe the dataset's mask, and in some of those SAM 3 follows the caption better. These are entries SAM 3 could not find, so this sample leans towards bad captions; it says nothing about the dataset as a whole.
+
+**Smoke test.** Passed: 40 steps on 2 GPUs, 0 skipped, four models trained and validated on 1,200 frames, all 2,243 label shards opened, W&B run and metrics file written.
+
+**Open (user's decision).** Full fill (about 12 h on 30 V100), or no fill and `STUDENT_SAM3_MIN_SCORE=0` on the existing labels (a SAM 3 term for 53.1 % of entries instead of 30.5 %; not every pair). Recommended: no fill.
+
+## 7zzzl. Captions first: a test of a captioner that is given the mask (13 Dec 2026)
+
+**Decisions (user's).** (1) Fix the captions, make sure teacher, students and SAM 3 work well on them, and only then label and train; the paper's data comes after the project works. (2) The SAM 3 student uses SAM 3's output as it is, also when it disagrees with the dataset's mask: that is how a model in use would behave.
+
+**Where the captions stand (from 7zp, 7zzh).** Hand check of 300: kept 67 % good, judge-rejected 46 %, rule-rejected 13 %; Qwen2-VL-7B on a redrawn picture of the region reached 45 % on rejected masks.
+
+**Built.** `data/dam_captioner.py`: NVIDIA DAM-3B-Self-Contained (commit 503eff61, 7.1 GB, NVIDIA Noncommercial license), which takes the image and the mask. Its code is pinned and runs with trust_remote_code; it was written for transformers 4.36 and uses one `match` statement, which is rewritten as if/else in the local copy (segEnv is Python 3.9; the download is kept as `.orig`). `data/fetch_dam.py` (download, checksums, patch, self-check), `data/dam_pilot.sh` (one job: that, then the 300 reviewed masks under three prompts, scored against the corrections, and a review set `review_dam`). `recaption_rejected.py pilot --backend dam`. `context_captioner.selfcheck_cases()` shares the synthetic pictures.
+
+**Also changed.** `sam3_labels.prompt_text`: a recaption is added AFTER the first caption in a record's audit, and the labeller read the first one, so SAM 3 would have been prompted with the old text while the students trained on the new. It now takes the last recaption if there is one. On the current data the two agree (600 of 600 sampled records: one check per mask, same text as the training tokens). `STUDENT_SAM3_MIN_SCORE` now defaults to 0 (every mask SAM 3 gave is used).
+
+**Tested.** The pilot path with a stand-in model (three prompts, review set, empty mask, refused option mixes, the order .to() / eval() before init_dam); verify and patch on the real code file and its published checksum (re-runs, a tampered file rejected); the patched file parses as Python 3.9 and the 68 names it imports from transformers, accelerate, huggingface_hub and torch exist in segEnv. **Not tested:** the DAM model itself (never run here), its speed and memory, whether it keeps to short answers.
+
+**Not to be run now.** The full SAM 3 fill and the training chain of 7zzzk: both would use the old captions.
+
+**Plan after the test.** Label `review_dam`; bar proposed: 85 % good over all masks. If met: recaption all 11,255,988 masks (kept ones too), rebuild the pack, hand-correct the 1,200 validation captions; retrain the teacher and check it uses the text; relabel with SAM 3; train the students. Open: whether the SAM 3 student also keeps the dataset-mask term in its loss (now: yes, equal weight).
+
+## 7zzzm. DAM-3B pilot results (job 4976803) (13 Dec 2026)
+
+**Ran cleanly** (Python 3.9, segEnv): download and checksums, patch, self-check 3/3, 300 masks x 3 prompts, 1.2 to 1.3 captions/s per V100 for the two short prompts (0.7 for the sentence prompt), 7.3 GB GPU memory. Outputs in `review/pilot_dam_1213_2246/` and `review_dam/review.jsonl` (292 rows, `dam-name`).
+
+**Word-match scores do not separate DAM from the old captions** (region right 66 % against 61 %, overlap F1 21 % against 33 to 45 %), because DAM writes about 12 words against about 4 in the hand corrections.
+
+**Blind rating by the assistant (not by the user)**: 72 masks (24 per group, seed 1), old and `dam-name` captions shuffled as A/B. Right = the main thing named is what the mask covers (extra details and cut-off endings ignored).
+
+| group | old, user's labels | old, assistant | DAM, assistant |
+|---|---|---|---|
+| kept | 79 % | 58 % | 92 % |
+| judge-rejected | 42 % | 29 % | 83 % (+12 % partly) |
+| rule-rejected | 4 % | 17 % | 92 % (+4 % partly) |
+| all (weighted) | 54 % | 44 % | 91 % (+2 % partly) |
+
+Agreement with the user's labels on the old captions: 57 of 72. An estimate only; the user's labels decide.
+
+**Problems.** DAM ignored "at most five words": long sentences ("the sky is a clear, vibrant blue with ..."), 239 of 300 start "the X is/features/has", about 52 end mid-phrase at the 16-token cap. SAM 3's text encoder takes 32 tokens and SAM 3 is built for short noun phrases.
+
+**Cost of the full run at the measured speed**: 11,255,988 masks / 1.3 per s = 2,405 GPU-hours = 80 h on 30 GPUs, one mask at a time. Batching is needed first.
+
+**Proposed (user to decide):** a second, text-only step (Qwen2.5-7B, already in scratch) that shortens each DAM caption to a short noun phrase, tried on these 300 before any labelling.
+
+Also: `review_dam*/` added to `.gitignore` (the pilot writes dataset pictures there; `review/` was already ignored).
+
+## 7zzzn. Shortening DAM's sentences into short labels (13 Dec 2026, user's go-ahead)
+
+**New.** `data/shorten_captions.py` + `data/shorten_pilot.sh`. Qwen2.5-7B-Instruct (already in scratch as the caption judge; bfloat16, the dtype its fetch self-check passed with) rewrites each DAM caption as a label of one to four words ("the sky is a clear, vibrant blue with no clouds visible" -> "clear blue sky"). Text only: it cannot repair a wrong name. A label is refused if it adds a word the description does not have, is longer than 6 words, names only "object" / "surface" and the like, or drops the X of "the X is / features ..." (193 of the 300 real captions have such an X); the row then keeps X alone, or else the DAM caption, and is counted. The ten made-up examples in the prompt come from no reviewed row. Output: `recaption_dam-short.jsonl` beside the input, `review_dam_short/` (review.jsonl and index.html, built by the job). The DAM sentence is kept in the field `long`.
+
+**Changed.** `data/recaption_rejected.py`: the review-set writer of `pilot --make-review` is now the function `write_review` (same behaviour), used by both.
+
+**Tested** (laptop, a stand-in for the model, the model's real chat template): unit cases of the guards; the whole command on the 300 real DAM captions (review set of blank labels, the page, a second run does not overwrite, a failed self-check writes nothing); prompt of about 361 tokens; `bash -n`; Python 3.9 parse. **Not tested:** what Qwen actually answers, and its speed: the job is the first real run.
+
+## 7zzzo. The cluster began losing data: offload to the drive and recovery (16 Dec 2026)
+
+**What happened.** The cluster is being wound down. In the project area (`barn/`), files had become all zero bytes at their original size (113 project files, among them `CHANGES.md` and `train.py` with uncommitted work; 8 tracked files that git still noticed, restored from git there; loose git objects; the project's CLIP and Prior weights in part; repeated reads of one weight file returned less each time). `scratch/` sampled intact.
+
+**Copied to the external drive `ML_Files`, folder `img/`** (layout mirrors the cluster home) with `img/tools/offload.py` (parallel, resumable, SHA-256 and empty-page count per file): secrets, code, hand labels, logs, W&B folder, trained weights, validation pack; the judged records, packs, SAM 3 labels and public models follow (`img/tools/copy_the_rest.sh`).
+
+**Recovered.** `CHANGES.md`, `train.py`, `data/segmentation_pack.py`, `data/fetch_dam.py` and the blank `archive/` files to their exact original sizes (git history, Claude Code's file history, session backups with the recorded edits replayed). 44 review pictures from the labelling pages. The Prior exactly (two damaged saves of the same weights merged, every record's CRC passes; `img/tools/merge_checkpoints.py`). The CLIP text and image encoders approximately (`img/tools/hybrid_checkpoint.py`: damaged records filled from the other save of the same training, mean weight difference 0.04 %; 1 MiB of the text encoder stays empty, in `transformer.layers.9.linear2.weight`).
+
+**This repository** was rebuilt on the drive from a fresh GitHub clone with the intact and recovered files over it. The ten tracked `.pyc` files are removed from the index (already ignored). `HANDOFF.md` added.
+
+**Lost.** Some job logs, `diagnostics/` results, older pilot outputs, one local GitHub Desktop stash.
+
+**Checked (16 Dec).** `data/student_eval.py` on all 1,200 validation frames (laptop CPU) with the rebuilt text encoder and Prior and the run-1 weights: teacher 0.5560 [0.5344, 0.5759] (recorded 0.556 [0.535, 0.577]), distilled 0.4983 (0.498), ablation 0.4674 (0.468), paired distilled - ablation +0.0308 [0.0219, 0.0399] (+0.031 [0.022, 0.040]). The recovered set reproduces the results. Output: `diagnostics/student_eval_recovered_1216.json`.

@@ -176,6 +176,9 @@ def make_captioner(args, examples):
     import torch
     from data.context_captioner import DEFAULT_DIR, ContextCaptioner
     device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if getattr(args, "backend", "qwen") == "dam":                            # a captioner that is given the mask itself (data/dam_captioner.py)
+        from data.dam_captioner import DEFAULT_DIR as DAM_DIR, DamCaptioner
+        return DamCaptioner(device, local_dir=args.model_dir or DAM_DIR)
     return ContextCaptioner(device, local_dir=args.model_dir or DEFAULT_DIR, side=args.side, views=args.views, color=args.color,
                             batch_size=args.batch_size, examples=examples, dim=args.dim, style=args.style, fill=args.fill, shape=args.shape, typed=args.typed)
 
@@ -299,6 +302,7 @@ def pilot_report(rows, speed=None, side_by_side=24):
 #  whether the region is an object or scenery, then ask for that sort of caption).
 #  v2 (first round): the whole-image settings against the region alone.
 SWEEPS = {
+    "dam": [("dam-name", {"prompt": "name"}), ("dam-what", {"prompt": "what"}), ("dam-sentence", {"prompt": "sentence"})],      # --backend dam: three ways of asking
     "v3": [("cut", {"views": "cut"}), ("cut-black", {"views": "cut", "fill": "black"}), ("cut-gray", {"views": "cut", "fill": "gray"}),
            ("cut-short", {"views": "cut", "shape": "short"}), ("cut-typed", {"views": "cut", "typed": True})],
     "v2": [("cutwhole", {}), ("cut", {"views": "cut"}), ("cut-black", {"views": "cut", "fill": "black"}), ("blur", {"views": "whole", "style": "blur"}), ("old", {"views": "auto"})],
@@ -427,8 +431,36 @@ def run_verify(cap, targets, pairs, by_setting, views, out_dir):
     print(f"wrote {out_path}", flush=True)
 
 
+def write_review(rows, label, review_src, make_review, strata="all", limit=0):
+    """A review set to label: the reviewed rows' ids and pictures with the NEW captions as the text. Captions that fail the rules are left out. Never
+    overwrites an existing set (see unique_dir). Returns the folder it wrote."""
+    src_rows = {json.loads(line)["id"]: json.loads(line) for line in open(os.path.join(review_src, "review.jsonl")) if line.strip()}
+    chosen = [r for r in rows if r["new"] and not r["reasons"] and (strata == "all" or r["category"] in ("rule", "judge"))]
+    random.Random(11).shuffle(chosen)                         # shuffled, so stopping early still covers every stratum
+    if limit:
+        chosen = chosen[:limit]
+    review_dir = unique_dir(make_review)
+    os.makedirs(review_dir, exist_ok=True)
+    with open(os.path.join(review_dir, "review.jsonl"), "w") as f:
+        for r in chosen:
+            row = dict(src_rows.get(r["id"], {k: r[k] for k in ("id", "shard", "record", "slot", "category", "weight") if k in r}))
+            row.update(text=r["new"], label=None, recaption_of=r["text"], setting=label)
+            row.pop("corrected", None)
+            f.write(json.dumps(row) + "\n")
+    link = os.path.join(review_dir, "images")
+    if not os.path.exists(link):
+        os.symlink(os.path.abspath(os.path.join(review_src, "images")), link)
+    print(f"wrote {review_dir}/review.jsonl: {len(chosen)} rows (setting '{label}', {'all strata' if strata == 'all' else 'the rule- and judge-rejected rows'}; "
+          f"captions that fail the rules are left out), same ids and pictures, the NEW captions as the text. To label them: python data/judge_review.py html --out {review_dir}")
+    return review_dir
+
+
 def cmd_pilot(args):
     from data.judge_review import records_of
+    if (args.backend == "dam") != (args.sweep == "dam") and args.sweep:
+        sys.exit("--sweep dam goes with --backend dam (the other sweeps change settings only the Qwen captioner has)")
+    if args.backend == "dam" and args.verify:
+        sys.exit("--verify is the Qwen model's checker; it is not available with --backend dam")
     labels = args.labels or os.path.join(args.review_dir, "review_labels.jsonl")
     rows = [json.loads(line) for line in open(labels) if line.strip()]
     if args.rows == "rejected":
@@ -466,7 +498,8 @@ def cmd_pilot(args):
         saved = {k: getattr(cap, k) for k in overrides}
         for k, v in overrides.items():
             setattr(cap, k, v)                                   # the model stays loaded; only how the pictures are made or what is asked changes
-        print(f"\n########## setting '{label}': views={cap.views} shape={cap.shape} typed={cap.typed} style={cap.style} fill={cap.fill} dim={cap.dim} side={cap.side}", flush=True)
+        how = cap.describe() if hasattr(cap, "describe") else f"views={cap.views} shape={cap.shape} typed={cap.typed} style={cap.style} fill={cap.fill} dim={cap.dim} side={cap.side}"
+        print(f"\n########## setting '{label}': {how}", flush=True)
         padded_before = cap.padded_batches
         t0 = time.time()
         results = cap.caption_pairs(pairs)
@@ -502,24 +535,7 @@ def cmd_pilot(args):
     print(f"\nall outputs of this run are in {out_dir}", flush=True)
     if args.make_review:
         label = args.review_setting if args.review_setting in by_setting else next(iter(by_setting))
-        src_rows = {json.loads(line)["id"]: json.loads(line) for line in open(os.path.join(args.review_dir, "review.jsonl")) if line.strip()}
-        chosen = [r for r in by_setting[label] if r["new"] and not r["reasons"] and (args.review_strata == "all" or r["category"] in ("rule", "judge"))]
-        random.Random(11).shuffle(chosen)                         # shuffled, so stopping early still covers every stratum
-        if args.review_limit:
-            chosen = chosen[:args.review_limit]
-        review_dir = unique_dir(args.make_review)
-        os.makedirs(review_dir, exist_ok=True)
-        with open(os.path.join(review_dir, "review.jsonl"), "w") as f:
-            for r in chosen:
-                row = dict(src_rows.get(r["id"], {k: r[k] for k in ("id", "shard", "record", "slot", "category", "weight") if k in r}))
-                row.update(text=r["new"], label=None, recaption_of=r["text"], setting=label)
-                row.pop("corrected", None)
-                f.write(json.dumps(row) + "\n")
-        link = os.path.join(review_dir, "images")
-        if not os.path.exists(link):
-            os.symlink(os.path.abspath(os.path.join(args.review_dir, "images")), link)
-        print(f"wrote {review_dir}/review.jsonl: {len(chosen)} rows (setting '{label}', {'all strata' if args.review_strata == 'all' else 'the rule- and judge-rejected rows'}; "
-              f"captions that fail the rules are left out), same ids and pictures, the NEW captions as the text. To label them: python data/judge_review.py html --out {review_dir}")
+        write_review(by_setting[label], label, args.review_dir, args.make_review, strata=args.review_strata, limit=args.review_limit)
 
 
 def cmd_verify_report(args):
@@ -579,6 +595,7 @@ def main():
 
     q = sub.add_parser("pilot", help="recaption the reviewed rows and compare with your labels and corrections")
     common(q)
+    q.add_argument("--backend", choices=("qwen", "dam"), default="qwen", help="the captioner: qwen = Qwen2-VL on a redrawn picture of the region; dam = DAM-3B, given the image and the mask")
     q.add_argument("--review-dir", default="review")
     q.add_argument("--labels", default=None, help="default <review-dir>/review_labels.jsonl")
     q.add_argument("--out-dir", default=None, help="where recaption_pilot.jsonl goes (default: the review dir)")

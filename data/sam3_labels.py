@@ -71,9 +71,11 @@ def _iou(a, b):
 
 
 def prompt_text(rec):
-    """The caption as written, from the record's audit (the pack keeps only token ids in `captions`, which decode lossily)."""
-    checks = (rec.get("caption_audit") or [None])[0]
-    text = ((checks or {}).get("checks") or [{}])[0].get("text")
+    """The caption the models are trained with, as written, from the record's audit (the pack keeps only token ids in `captions`, which decode lossily). The audit keeps every caption the
+    mask has had: a recaption is ADDED after the first one and is the one in `captions`, so the last recaption wins; without one it is the first caption."""
+    checks = ((rec.get("caption_audit") or [None])[0] or {}).get("checks") or [{}]
+    new = [c for c in checks if c.get("source") == "recaption"]
+    text = (new[-1] if new else checks[0]).get("text")
     if not isinstance(text, str) or not text.strip():
         raise ValueError("a record without a caption text in caption_audit[0]['checks'][0]['text']")
     return text.strip()
@@ -110,10 +112,13 @@ class ChainShard:
     def __len__(self):
         return len(self.idxs)
 
+    def __getitem__(self, j):
+        rec, (part, local) = self.chain[self.idxs[j]], self.keys[j]
+        return {"key": [int(part), int(local)], "source": "main" if part == 0 else "rejected", "text": prompt_text(rec), "image": rec["image"], "mask": rec["masks"][0]}
+
     def __iter__(self):
-        for i, (part, local) in zip(self.idxs, self.keys):
-            rec = self.chain[i]
-            yield {"key": [int(part), int(local)], "source": "main" if part == 0 else "rejected", "text": prompt_text(rec), "image": rec["image"], "mask": rec["masks"][0]}
+        for j in range(len(self.idxs)):
+            yield self[j]
 
 
 def cmd_export(args):
@@ -220,6 +225,40 @@ class Sam3Backend:
             masks = masks[:, 0]
         return masks > 0.5, scores.reshape(-1)
 
+    def predict_top(self, pil_image, text):
+        """SAM 3's TOP-RANKED candidate whatever its score (CHANGES.md 7zzzj): (mask HxW bool, score). The processor drops every candidate under its confidence threshold, so for this call the
+        model's output is cut to its best query before the processor sees it (one mask is then enlarged to the image, not all of them) and the threshold is lifted. The presence score is one
+        number per image and prompt, so the best query by its own logit is the best one overall."""
+        self._hook_top()
+        old = self.processor.confidence_threshold
+        self.processor.confidence_threshold, self._top_only = -1.0, True
+        try:
+            masks, scores = self.predict(pil_image, text)
+        finally:
+            self.processor.confidence_threshold, self._top_only = old, False
+        if len(scores) != 1:
+            raise RuntimeError(f"expected SAM 3's one top candidate, got {len(scores)}")
+        return masks[0], float(scores[0])
+
+    def _hook_top(self):
+        if getattr(self, "_hooked", False):
+            return
+        model = self.processor.model
+        original = model.forward_grounding
+
+        def forward_grounding(*args, **kwargs):
+            out = original(*args, **kwargs)
+            if not self._top_only:
+                return out
+            q = int(out["pred_logits"][0, :, 0].argmax())               # [1 image, queries, 1]
+            out = dict(out)
+            for key in ("pred_logits", "pred_masks", "pred_boxes"):
+                out[key] = out[key][:, q:q + 1]
+            return out
+
+        model.forward_grounding = forward_grounding
+        self._hooked, self._top_only = True, False
+
 
 class MockBackend:
     """A stand-in for tests (NO SAM 3): deterministic blobs from a hash of the text; ignores everything else, like the real thing ignores the dataset's mask."""
@@ -235,6 +274,25 @@ class MockBackend:
             y0, x0 = rng.randint(0, h // 2), rng.randint(0, w // 2)
             masks[k, y0:y0 + h // 3, x0:x0 + w // 3] = True
         return masks, rng.rand(n).astype(np.float32)
+
+    def predict_top(self, pil_image, text):
+        """The stand-in's "top candidate": a small blob with a tiny score; every seventh text gives a blank one, so that the blank case is exercised."""
+        w, h = pil_image.size
+        seed = sum(ord(c) * (k + 1) for k, c in enumerate(text)) % (2 ** 31)
+        mask = np.zeros((h, w), dtype=bool)
+        if seed % 7:
+            mask[h // 4:h // 2, w // 4:w // 2] = True
+        return mask, 0.001
+
+
+def forced_answer(backend, image, text, gt_mask):
+    """For an entry with NO mask (nothing above the confidence floor): SAM 3's top candidate anyway, so that every image / caption pair has a SAM 3 mask. Marked `forced`; `blank` when that mask is
+    empty (SAM 3's best guess is "nothing here"). n stays 0: no instance cleared the floor. The dataset's mask is used for the diagnostic iou_gt ONLY."""
+    cand, score = backend.predict_top(image, text)
+    if cand.shape != gt_mask.shape:
+        from PIL import Image
+        cand = np.array(Image.fromarray(cand.astype(np.uint8) * 255).resize(gt_mask.shape[::-1], Image.NEAREST)) > 127
+    return {"mask": _encode_mask(cand), "score": round(float(score), 6), "n": 0, "iou_gt": round(_iou(cand, gt_mask), 4), "forced": True, "blank": not bool(cand.any())}
 
 
 def teacher_answer(backend, image, text, gt_mask, select="top1"):
@@ -340,6 +398,16 @@ def cmd_label(args):
         shards = [x for x in shards if int(x[0].split("_")[1]) in want]
     if not shards:
         sys.exit(f"no shards in {args.input or args.seg_dir}" + (f" matching --shards {args.shards}" if args.shards else ""))
+    if args.fill_from:                                                     # the same entries in the same shards as the labels being completed, or the copy would pair masks with other entries
+        if os.path.abspath(args.fill_from) == os.path.abspath(args.out):
+            sys.exit("--fill-from and --out must be different folders (the existing labels are left as they are)")
+        src = os.path.join(args.fill_from, "label_plan.json")
+        if not os.path.exists(src):
+            sys.exit(f"--fill-from {args.fill_from}: no label_plan.json there")
+        other = {k: json.load(open(src)).get(k) for k in plan}
+        if other != plan:
+            sys.exit(f"--fill-from {args.fill_from} was labelled with other settings ({other}) than this run ({plan})")
+        plan = dict(plan, fill_from=args.fill_from)
     os.makedirs(args.out, exist_ok=True)
     plan_path = os.path.join(args.out, "label_plan.json")                  # every worker and every resubmit must use the same selection of entries
     if os.path.exists(plan_path):
@@ -363,15 +431,33 @@ def cmd_label(args):
         od = os.path.join(args.out, name)
         if os.path.exists(os.path.join(od, "DONE")):
             continue
+        have = None
+        if args.fill_from:
+            src = os.path.join(args.fill_from, name)
+            if not os.path.exists(os.path.join(src, "DONE")):
+                raise SystemExit(f"--fill-from: {src} is not a finished shard")
+            have = PackedRecords(src, "train")
         reader, shard_keys = opener()
+        if have is not None and (len(have) != len(reader) or not np.array_equal(np.load(os.path.join(args.fill_from, name, "keys.npy")), np.asarray(shard_keys))):
+            raise SystemExit(f"--fill-from: {name} there does not hold the same entries as this run's {name}")
         writer = PackedWriter(od, "train")
         t0 = time.time()
-        first_errors = 0
-        for j, rec in enumerate(reader):
+        first_errors, new = 0, 0
+        for j in range(len(reader)):
             if args.limit and j >= args.limit:                             # --limit is per shard
                 break
+            old = have[j] if have is not None else None
+            if old is not None and old.get("mask") is not None:            # filling: this entry has its mask already, copied as it is (SAM 3 is not asked again)
+                writer.add(old)
+                continue
+            if args.limit_new and new >= args.limit_new:                   # --limit-new: a trial on so many of the missing ones per shard
+                break
+            rec = reader[j]
             try:
-                ans = teacher_answer(be, _decode_image(rec["image"]), rec["text"], _decode_mask(rec["mask"]), args.select)
+                if have is not None:
+                    ans = forced_answer(be, _decode_image(rec["image"]), rec["text"], _decode_mask(rec["mask"]))
+                else:
+                    ans = teacher_answer(be, _decode_image(rec["image"]), rec["text"], _decode_mask(rec["mask"]), args.select)
             except Exception as e:                                         # noqa: BLE001  one entry must not stop the run; a wrong API must
                 errors += 1
                 first_errors += 1 if done_total < 100 else 0
@@ -382,13 +468,17 @@ def cmd_label(args):
                     raise SystemExit("more than 30 of the first 100 entries failed: the SAM 3 API does not match this script; run `check` and read its output")
             writer.add(dict(key=rec["key"], source=rec["source"], **ans))
             done_total += 1
-            if (j + 1) % 500 == 0:
-                print(f"  {name}: {j + 1} entries, {(j + 1) / (time.time() - t0):.1f} entries/s, errors so far {errors}", flush=True)
+            new += 1
+            if new % 500 == 0:
+                print(f"  {name}: {new} entries labelled ({j + 1} of the shard done), {new / (time.time() - t0):.1f} entries/s, errors so far {errors}", flush=True)
         n = writer.close()
         np.save(os.path.join(od, "keys.npy"), np.asarray(shard_keys)[:n])
-        complete = n == len(reader)                                        # a shard cut short by --limit is marked PARTIAL, so a later full run redoes it instead of skipping it
-        open(os.path.join(od, "DONE" if complete else "PARTIAL"), "w").write(json.dumps({"entries": n, "seconds": round(time.time() - t0, 1), "finished": time.strftime("%Y-%m-%d %H:%M:%S")}))
-        print(f"{name}: {n} entries in {time.time() - t0:.0f} s" + ("" if complete else "  (PARTIAL: stopped by --limit)"), flush=True)
+        complete = n == len(reader)                                        # a shard cut short by --limit / --limit-new is marked PARTIAL, so a later full run redoes it instead of skipping it
+        info = {"entries": n, "seconds": round(time.time() - t0, 1), "finished": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if have is not None:
+            info["new"] = new
+        open(os.path.join(od, "DONE" if complete else "PARTIAL"), "w").write(json.dumps(info))
+        print(f"{name}: {n} entries in {time.time() - t0:.0f} s" + (f", {new} of them newly labelled" if have is not None else "") + ("" if complete else "  (PARTIAL: stopped by the limit)"), flush=True)
     print(f"worker {args.worker} done: {done_total} entries, {errors} errors", flush=True)
 
 
@@ -399,16 +489,20 @@ def cmd_report(args):
     if not shards:
         sys.exit(f"no finished shards in {args.out}")
     rows, secs, n_entries, n_err = [], 0.0, 0, 0                          # rows keep only the small fields: the masks stay on disk (a full run is 11 M entries)
+    n_new = None
     for d in shards:
         info = json.loads(open(marker(d)).read() or "{}")
         secs += info.get("seconds", 0.0)
         n_entries += info.get("entries", 0)
+        if "new" in info:
+            n_new = (n_new or 0) + info["new"]
         for r in PackedRecords(d, "train"):
             n_err += "error" in r
-            rows.append((r["source"], r["mask"] is not None, r["score"], r["n"], r["iou_gt"]))
+            rows.append((r["source"], r["mask"] is not None, r["score"], r["n"], r["iou_gt"], r.get("forced", False), r.get("blank", False)))
     f = lambda xs, q: float(np.percentile(xs, q)) if len(xs) else float("nan")                  # noqa: E731
-    print(f"{len(rows):,} entries in {len(shards)} shards; errors {n_err}; speed {n_entries / max(secs, 1e-9):.2f} entries/s per process "
-          f"(summed over the shards' own timings)")
+    rate = (n_entries if n_new is None else n_new) / max(secs, 1e-9)
+    print(f"{len(rows):,} entries in {len(shards)} shards; errors {n_err}; " + ("" if n_new is None else f"{n_new:,} newly labelled (the rest copied); ")
+          + f"speed {rate:.2f} {'entries' if n_new is None else 'new entries'}/s per process (summed over the shards' own timings)")
     for src in ("main", "rejected"):
         rs = [r for r in rows if r[0] == src]
         if not rs:
@@ -416,15 +510,20 @@ def cmd_report(args):
         got = [r for r in rs if r[1]]
         sc = [r[2] for r in got]
         iou = [r[4] for r in got]
-        print(f"\n== {src}: {len(rs):,} entries; SAM 3 found something for {len(got):,} ({100 * len(got) / len(rs):.0f}%); instances returned: mean {np.mean([r[3] for r in rs]):.2f}")
+        print(f"\n== {src}: {len(rs):,} entries; with a SAM 3 mask {len(got):,} ({100 * len(got) / len(rs):.0f}%); instances returned: mean {np.mean([r[3] for r in rs]):.2f}")
+        forced = [r for r in got if r[5]]
+        if forced:
+            solid = [r for r in forced if not r[6]]
+            print(f"   forced (SAM 3's top candidate, nothing above the floor): {len(forced):,}; blank mask {100 * (1 - len(solid) / len(forced)):.0f}%; IoU with the dataset's mask >= 0.5: "
+                  f"{100 * np.mean([r[4] >= 0.5 for r in forced]):.0f}% of them" + (f", {100 * np.mean([r[4] >= 0.5 for r in solid]):.0f}% of the non-blank; median IoU of the non-blank {f([r[4] for r in solid], 50):.2f}" if solid else ""))
         if got:
             print(f"   score: p10 {f(sc, 10):.2f}  median {f(sc, 50):.2f}  p90 {f(sc, 90):.2f};  IoU with the dataset's mask (diagnostic): median {f(iou, 50):.2f}, mean {np.mean(iou):.2f}")
             print(f"   {'score >=':>9} {'entries kept':>13} {'share of all':>13} {'median IoU w/ dataset mask':>27} {'share IoU >= 0.5':>17}")
-            for t in (0.05, 0.3, 0.5, 0.7, 0.9):
+            for t in (0.0, 0.05, 0.3, 0.5, 0.7, 0.9):
                 k = [r for r in got if r[2] >= t]
                 if k:
                     print(f"   {t:9.2f} {len(k):13,d} {100 * len(k) / len(rs):12.0f}% {f([r[4] for r in k], 50):27.2f} {100 * np.mean([r[4] >= 0.5 for r in k]):16.0f}%")
-    per_s = n_entries / max(secs, 1e-9)
+    per_s = 0 if n_new is not None else n_entries / max(secs, 1e-9)           # a fill copies most entries, so no full-run projection from it
     if per_s > 0:
         full = 11_210_922
         print(f"\nAt {per_s:.1f} entries/s per GPU, all {full:,} entries would take about {full / per_s / 3600:.0f} GPU-hours on this kind of GPU ({full / per_s / 3600 / 30:.0f} hours on 30 of them).")
@@ -500,6 +599,8 @@ def main():
     lb.add_argument("--worker", type=int, default=0)
     lb.add_argument("--workers", type=int, default=1, help="this process takes every workers-th shard (one process per GPU)")
     lb.add_argument("--limit", type=int, default=0, help="at most this many entries from each shard (a trial; such a shard is marked PARTIAL and a later full run redoes it)")
+    lb.add_argument("--fill-from", default=None, help="finished labels to COMPLETE: entries with a mask are copied, for the others SAM 3's top candidate is kept whatever its score (written to --out)")
+    lb.add_argument("--limit-new", type=int, default=0, help="with --fill-from: at most this many newly labelled entries per shard (a trial; the shard is PARTIAL)")
     lb.add_argument("--shards", default=None, help="only these shard numbers, e.g. 0,4 or 0-3 (default: all)")
     lb.set_defaults(fn=cmd_label)
     cp = sub.add_parser("compare", help="two label outputs on the same entries (fp32 vs fp16): mask and score differences")

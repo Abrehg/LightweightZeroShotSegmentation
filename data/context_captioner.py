@@ -239,6 +239,24 @@ def judge_text(text):
     return reasons
 
 
+def selfcheck_cases():
+    """Three synthetic pictures whose marked region has an obvious name: [(label, image, mask, words that name it)]."""
+    from PIL import Image, ImageDraw
+    cases = []
+    im = Image.new("RGB", (640, 480), (120, 120, 120)); ImageDraw.Draw(im).rectangle((200, 150, 440, 330), fill=(220, 20, 20))
+    m = Image.new("L", im.size, 0); ImageDraw.Draw(m).rectangle((200, 150, 440, 330), fill=255)
+    cases.append(("a red square on grey", im, m, ("red", "square", "rectangle", "box", "block")))
+    im = Image.new("RGB", (640, 480), (90, 170, 90)); d = ImageDraw.Draw(im)
+    for y in range(290):
+        d.line((0, y, 640, y), fill=(110 + y // 6, 170 + y // 9, 235))
+    d.ellipse((120, 60, 300, 130), fill=(250, 250, 250)); d.ellipse((380, 100, 560, 160), fill=(245, 245, 245))
+    sky = Image.new("L", im.size, 0); ImageDraw.Draw(sky).rectangle((0, 0, 640, 289), fill=255)
+    grass = Image.new("L", im.size, 0); ImageDraw.Draw(grass).rectangle((0, 290, 640, 480), fill=255)
+    cases.append(("the sky above a green field", im, sky, ("sky", "blue", "cloud")))
+    cases.append(("the green field under a sky", im, grass, ("grass", "green", "field", "lawn", "ground", "meadow")))
+    return cases
+
+
 # ------------------------------------------------------------------------------------------------------------------- model
 def attn_choices(device, torch_version):
     """Attention implementations to try, best first. torch's fused attention ("sdpa") is asked for only on a GPU AND with torch >= 2.1.1: transformers 4.46 raises
@@ -462,19 +480,7 @@ class ContextCaptioner:
     def selfcheck(self):
         """(ok, report): three synthetic pictures whose marked region has an obvious name. Passes when at least two of three are named right. Also reports whether a
         batch of two gives the same words as one at a time (padding must not change a greedy answer); that one is a warning, not a failure."""
-        from PIL import Image, ImageDraw
-        cases = []
-        im = Image.new("RGB", (640, 480), (120, 120, 120)); ImageDraw.Draw(im).rectangle((200, 150, 440, 330), fill=(220, 20, 20))
-        m = Image.new("L", im.size, 0); ImageDraw.Draw(m).rectangle((200, 150, 440, 330), fill=255)
-        cases.append(("a red square on grey", im, m, ("red", "square", "rectangle", "box", "block")))
-        im = Image.new("RGB", (640, 480), (90, 170, 90)); d = ImageDraw.Draw(im)
-        for y in range(290):
-            d.line((0, y, 640, y), fill=(110 + y // 6, 170 + y // 9, 235))
-        d.ellipse((120, 60, 300, 130), fill=(250, 250, 250)); d.ellipse((380, 100, 560, 160), fill=(245, 245, 245))
-        sky = Image.new("L", im.size, 0); ImageDraw.Draw(sky).rectangle((0, 0, 640, 289), fill=255)
-        grass = Image.new("L", im.size, 0); ImageDraw.Draw(grass).rectangle((0, 290, 640, 480), fill=255)
-        cases.append(("the sky above a green field", im, sky, ("sky", "blue", "cloud")))
-        cases.append(("the green field under a sky", im, grass, ("grass", "green", "field", "lawn", "ground", "meadow")))
+        cases = selfcheck_cases()
         pairs = [(c[1], c[2]) for c in cases]
         results = self.caption_pairs(pairs)                                 # one batch (the first two share a picture count, the third has two pictures)
         singles = [self.caption_pairs([p])[0] for p in pairs]               # the same pictures one at a time

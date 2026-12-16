@@ -43,15 +43,22 @@
 #   STUDENT_REJECTED_AS=distill_only is the first design (only the distilled student learns from those entries, from the teacher's mask): the first full student run (job 4938173) used it.
 #   STUDENT_ARMS=teacher,student,ablation (default) | all (= with sam3; or teacher+student+ablation+sam3) | sam3: which models this job trains (sbatch --export cannot carry a comma inside a value: use all or +). 'sam3' alone is a job with NO teacher forward pass (no CLIP, Prior, decoder):
 #   it needs only STUDENT_SAM3_LABELS and runs on the same data in the same order as the joint job (same pack, seed and number of GPUs). The SAM3 student's extra term is a binary cross-entropy to
-#   SAM 3's frozen mask (STUDENT_SAM3_KD_WEIGHT, default 1), used where SAM 3's score is at least STUDENT_SAM3_MIN_SCORE (default 0.5); elsewhere it trains on the truth alone, like the ablation.
+#   SAM 3's frozen mask (STUDENT_SAM3_KD_WEIGHT, default 1), used where SAM 3's score is at least STUDENT_SAM3_MIN_SCORE (default 0: every mask SAM 3 gave, right or wrong); an entry without one trains on the truth alone, like the ablation.
 #   STUDENT_SAM3_LABELS=<scratch>/sam3_labels is the output of data/sam3_label.sh (finished shard_*/ folders; entries it has no mask for are fine).
 #   A NEW student run needs a NEW CHECKPOINT_DIR (an old one holds finished student checkpoints, and the phase would count as done); DECODER_DIR=<folder with sam_decoder_best_*> tells it where the finished
 #   decoder is, so nothing has to be copied. Example, all three models on all 11.2 M entries:
 #     sbatch --export=ALL,STAGES=student,CHECKPOINT_DIR=<scratch>/weights_seg_v3,DECODER_DIR=<scratch>/weights_seg_v2,SAM_VARIANT=grid28,TEACHER_STUDENT_EPOCHS=1,STUDENT_REJECTED_DIR=<scratch>/segmentation/rejected_parts train_seg.sh
 #   With adamw the weight decay means lr*wd*w per step (0.01 is usual); with adam it is added to the gradient (the old 0.0025 shrank every weight below 0.17 in job 4919984).
 #   Use a NEW CHECKPOINT_DIR for a new decoder: the old directory holds a checkpoint whose name ends in _nan, which train.py cannot read.
+#   THE STUDENT STUDY (CHANGES.md 7zzzf): a job whose only stage is `student` records, for the paper, what each model costs and how it learns: loss curves (truth term, teacher / SAM 3 term and Prior readout
+#   apart), validation after every save (loss, ranked IoU, IoU at 0, agreement with the teacher), gradient norms, learning rates, GPU time per model and step, GPU energy and power (NVML; attributed to the
+#   models by their share of the measured GPU time, GPU boards only), parameters and forward FLOPs. All models train in THIS ONE process on the same batches, so the time, GPUs and data are identical.
+#   It is its own W&B run, student-study-<jobid> in the group student-study (STUDY_NAME=<name> fixes the name AND the run id, so a continuation job after the 48 h limit resumes the same W&B run: give
+#   a NEW name for a new trial), and a file <CHECKPOINT_DIR>/study/metrics_job<jobid>.jsonl that survives a failed W&B upload. Then: python data/study_report.py --dir <CHECKPOINT_DIR>/study
+#   While the study is on, the students run in every order in turn (one order per profiled block): a model's measured time depended on its place in the sequence (job 4967621).
+#   STUDY_METRICS=0 switches it off; STUDY_LOG_EVERY=100 steps per logged interval; STUDY_PROFILE_EVERY=25 (every 25th step is timed with CUDA events: one synchronisation per timed step).
 # Tunables (env): STAGES (decoder,student), SMOKE, SEG_DIR, TEACHER_DIR, CHECKPOINT_DIR, LR_SCALE_EXPONENT, DECODER_LR, TEACHER_LR, STUDENT_LR, SAVE_FREQ,
-# SEG_MAX_STEPS_PER_EPOCH, SAM_DECODER_EPOCHS, TEACHER_STUDENT_EPOCHS, SEG_MAX_FRAMES, SEG_NUM_WORKERS, GRAD_CLIP_NORM, SEG_LOG_EVERY, PROJECT_DIR, VENV_NAME.
+# SEG_MAX_STEPS_PER_EPOCH, SAM_DECODER_EPOCHS, TEACHER_STUDENT_EPOCHS, SEG_MAX_FRAMES, SEG_NUM_WORKERS, GRAD_CLIP_NORM, SEG_LOG_EVERY, STUDY_METRICS, STUDY_NAME, STUDY_LOG_EVERY, STUDY_PROFILE_EVERY, PROJECT_DIR, VENV_NAME.
 
 # --- User-configurable ---
 [ -f "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" ] && . "${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}/load_secrets.sh" && load_secrets   # CLUSTER_HOME etc. from .secrets.env
@@ -108,9 +115,9 @@ if [ "${SMOKE:-0}" = "1" ]; then
     export CHECKPOINT_DIR=${SMOKE_CHECKPOINT_DIR:-${CHECKPOINT_DIR}_smoke_${SAM_VARIANT:-legacy}_${SLURM_JOB_ID:-manual}}
     export SAM_DECODER_EPOCHS=${SAM_DECODER_EPOCHS:-1} TEACHER_STUDENT_EPOCHS=${TEACHER_STUDENT_EPOCHS:-1}
 fi
-echo "stages=$TRAIN_STAGES smoke=${SMOKE:-0} seg=$SEG_LOCAL_DIR teacher=$TEACHER_DIR checkpoints=$CHECKPOINT_DIR lr_scale_exponent=$LR_SCALE_EXPONENT save_freq=$SAVE_FREQ"
+echo "stages=$TRAIN_STAGES smoke=${SMOKE:-0} seg=$SEG_LOCAL_DIR teacher=$TEACHER_DIR checkpoints=$CHECKPOINT_DIR lr_scale_exponent=$LR_SCALE_EXPONENT save_freq=$SAVE_FREQ study_metrics=${STUDY_METRICS:-1} study_name=${STUDY_NAME:-student-study-$SLURM_JOB_ID}"
 echo "decoder: SAM_VARIANT=${SAM_VARIANT:-legacy} DECODER_OPT=${DECODER_OPT:-adam} DECODER_LR=${DECODER_LR:-default} DECODER_WEIGHT_DECAY=${DECODER_WEIGHT_DECAY:-default} TEACHER_OPT=${TEACHER_OPT:-adamw_grouped} TEACHER_WEIGHT_DECAY=${TEACHER_WEIGHT_DECAY:-default(0.01)} STUDENT_OPT=${STUDENT_OPT:-adamw_grouped} STUDENT_LR=${STUDENT_LR:-default(1e-4)} STUDENT_WEIGHT_DECAY=${STUDENT_WEIGHT_DECAY:-default(0.01)} STUDENT_PAD_MASK=${STUDENT_PAD_MASK:-1} STUDENT_PRIOR_WEIGHT=${STUDENT_PRIOR_WEIGHT:-1.0} STUDENT_KD=${STUDENT_KD:-bce} STUDENT_REJECTED_DIR=${STUDENT_REJECTED_DIR:-off} STUDENT_REJECTED_FRACTION=${STUDENT_REJECTED_FRACTION:-1} STUDENT_REJECTED_KD_SCALE=${STUDENT_REJECTED_KD_SCALE:-1}"
-echo "student phase: STUDENT_ARMS=${STUDENT_ARMS:-teacher,student,ablation} STUDENT_REJECTED_AS=${STUDENT_REJECTED_AS:-shared} STUDENT_SAM3_LABELS=${STUDENT_SAM3_LABELS:-none} STUDENT_SAM3_MIN_SCORE=${STUDENT_SAM3_MIN_SCORE:-0.5} DECODER_DIR=${DECODER_DIR:-<CHECKPOINT_DIR>}"
+echo "student phase: STUDENT_ARMS=${STUDENT_ARMS:-teacher,student,ablation} STUDENT_REJECTED_AS=${STUDENT_REJECTED_AS:-shared} STUDENT_SAM3_LABELS=${STUDENT_SAM3_LABELS:-none} STUDENT_SAM3_MIN_SCORE=${STUDENT_SAM3_MIN_SCORE:-0} DECODER_DIR=${DECODER_DIR:-<CHECKPOINT_DIR>}"
 [ -f "$SEG_DIR/pack/manifest.json" ] && { echo "pack manifest:"; cat "$SEG_DIR/pack/manifest.json"; echo; }
 
 cd "$PROJECT_DIR"
@@ -138,6 +145,9 @@ if [ -z "${GPUS_PER_NODE:-}" ]; then
     else GPUS_PER_NODE=6; fi
 fi
 echo "Starting distributed training: nodes=$SLURM_NNODES gpus_per_node=$GPUS_PER_NODE master=$MASTER_IP:$MASTER_PORT"
+# Open files: the soft limit (often 1024) is raised as far as the system allows, and written to the log (srun hands the limit on to the tasks).
+ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+echo "open-file limit: soft $(ulimit -Sn), hard $(ulimit -Hn)"
 srun --ntasks="$SLURM_NNODES" --ntasks-per-node=1 \
     python -m torch.distributed.run \
     --nnodes=$SLURM_NNODES \

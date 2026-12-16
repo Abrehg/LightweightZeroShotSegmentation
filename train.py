@@ -54,6 +54,7 @@ requests.Session.request = _patched_request
 
 import torch
 import re
+import itertools
 import contextlib
 import glob
 import shutil
@@ -67,6 +68,7 @@ from models.clip_model import create_text_encoder, create_image_encoder, CLIPWra
 from models.prior_model import create_prior, PriorLoss
 from models.SAM_model import iou_loss, create_SAM, make_optimizer
 from models.distill_model import create_Student
+import student_telemetry        # the paper's measurements of the student phase (CHANGES.md 7zzzf)
 from data.custom400m import adaptive_collate, get_laion_dataset, LAION_LOCAL_DEFAULT_DIR
 from data.segmentation import (
     SAM_adaptive_collate, SAM_adaptive_collate_with_sam3, SAM_adaptive_collate_with_sam3_flag,
@@ -201,7 +203,7 @@ HYPERPARAMS = {
     "STUDENT_ARMS": os.environ.get("STUDENT_ARMS", "teacher,student,ablation"),
     "STUDENT_REJECTED_AS": os.environ.get("STUDENT_REJECTED_AS", "shared"),
     "STUDENT_SAM3_LABELS": os.environ.get("STUDENT_SAM3_LABELS", ""),
-    "STUDENT_SAM3_MIN_SCORE": float(os.environ.get("STUDENT_SAM3_MIN_SCORE", 0.5)),
+    "STUDENT_SAM3_MIN_SCORE": float(os.environ.get("STUDENT_SAM3_MIN_SCORE", 0.0)),
     "STUDENT_SAM3_KD_WEIGHT": float(os.environ.get("STUDENT_SAM3_KD_WEIGHT", 1.0)),
     "DECODER_DIR": os.environ.get("DECODER_DIR", ""),
     "WARMUP_STEPS": int(os.environ.get("WARMUP_STEPS", 1000)),
@@ -296,8 +298,16 @@ HYPERPARAMS = {
     "TEACHER_DIR": os.environ.get("TEACHER_DIR", "weights"),
     # Prior's own checkpoints go here, so they never mix with the ground-truth CLIP files.
     "PRIOR_CHECKPOINT_DIR": os.environ.get("PRIOR_CHECKPOINT_DIR", os.path.join("weights", "prior")),
-    "WANDB_PROJECT_NAME": "Zero Shot Segmentation",
-    "WANDB_ENTITY_NAME": "adityaasuratkal-rensselaer-polytechnic-institute"
+    "WANDB_PROJECT_NAME": os.environ.get("WANDB_PROJECT_NAME", "Zero Shot Segmentation"),
+    "WANDB_ENTITY_NAME": "adityaasuratkal-rensselaer-polytechnic-institute",
+    # THE STUDENT STUDY (CHANGES.md 7zzzf). A job whose only stage is `student` is its own W&B run, named student-study-<job id> (or STUDY_NAME, which also lets a continuation job
+    # resume the same W&B run: use a NEW name for a new trial), in the group student-study. All models of the phase are trained in this one process on the same batches, so GPUs, wall
+    # time and data are identical by construction; the study records what each costs (GPU energy and time) and how it learns. STUDY_METRICS=0 switches all of it off (no hook then does anything).
+    # STUDY_LOG_EVERY: steps per logged interval; STUDY_PROFILE_EVERY: every n-th step is timed with CUDA events (each timed step costs one synchronisation).
+    "STUDY_METRICS": int(os.environ.get("STUDY_METRICS", 1)),
+    "STUDY_NAME": os.environ.get("STUDY_NAME", ""),
+    "STUDY_LOG_EVERY": int(os.environ.get("STUDY_LOG_EVERY", 100)),
+    "STUDY_PROFILE_EVERY": int(os.environ.get("STUDY_PROFILE_EVERY", 25)),
 }
 
 def get_device():
@@ -1318,6 +1328,7 @@ def _step_or_skip(optimizer, params, state):
     """Clips the (already all-reduced) gradients and steps. A non-finite gradient skips the step instead of writing NaN into every weight; all
     ranks hold the same averaged gradient, so they all make the same choice. Gives up after SEG_MAX_BAD_STEPS in a row. Returns True if it stepped."""
     grad_norm = torch.nn.utils.clip_grad_norm_(params, HYPERPARAMS["GRAD_CLIP_NORM"])
+    state["grad_norm"] = float(grad_norm)          # before clipping; the study logs it (the isfinite test below synchronises anyway)
     if torch.isfinite(grad_norm):
         optimizer.step()
         state["bad_streak"] = 0
@@ -1589,7 +1600,9 @@ def _sam3_frame_loss(sam3_student, sam3_out, sam3_target, mask, distill_only):
     sup = 0.0 if distill_only else 1.0
     if sam3_target is not None:
         return module.compute_sam3_loss(sam3_out, sam3_target, mask, kd_weight=HYPERPARAMS["STUDENT_SAM3_KD_WEIGHT"], sup_weight=sup)
-    return iou_loss(sam3_out, mask) * sup
+    loss = iou_loss(sam3_out, mask) * sup
+    module.last_parts = {"kd": None, "sup": loss.detach()}          # no SAM 3 term for this frame (the study's curves count only the frames that have one)
+    return loss
 
 
 def _student_frame_losses(student, ablation_student, sam3_student, teacher_out, student_out, ablation_out, sam3_out, mask, sam3_target, teacher_prior, prior_weight,
@@ -1615,6 +1628,124 @@ def _student_frame_losses(student, ablation_student, sam3_student, teacher_out, 
     out["prior"] = student.module.prior_loss(teacher_prior) if prior_weight > 0 else None
     out["student_total"] = out["student_mask"] + (prior_weight * out["prior"] if out["prior"] is not None else 0.0)
     return out
+
+
+# ======== The student study: helpers (CHANGES.md 7zzzf) ========
+_STUDY_VAL_METRICS = ("ranked_iou", "hard_iou")
+_STUDY_VAL_VS_TEACHER = ("corr_logits", "corr_residuals", "abs_prob_diff")
+
+
+def _study_val_means(names):
+    """One _FiniteMean per (model, metric), always in the same order: every rank reduces this list with the validation losses, so the order must be the same everywhere."""
+    keys = [(n, m) for n in names for m in _STUDY_VAL_METRICS]
+    keys += [(n, m) for n in names if n != "teacher" for m in _STUDY_VAL_VS_TEACHER]
+    return {k: _FiniteMean() for k in keys}
+
+
+def _study_val_frame(means, outs, gt):
+    """The validation metrics of ONE frame. outs: {model: logits [1,H,W]} with the teacher among them; gt: the true mask [1,H,W]. Ranked IoU (the top-k pixels by score, k = the mask's size: threshold-free),
+    IoU at logit 0, and for each student its agreement with the teacher: the correlation of the logits, the correlation of the residuals p - truth (do the two share their ERRORS? the part a label-only
+    student cannot explain) and the mean |p_student - p_teacher|. The same definitions as data/student_eval.py, which does the final paper evaluation on the saved weights."""
+    gt = gt.detach()
+    t_logit = outs["teacher"].detach()
+    t_prob = torch.sigmoid(t_logit)
+    for name, logits in outs.items():
+        logits = logits.detach()
+        for metric, fn in (("ranked_iou", student_telemetry.ranked_iou), ("hard_iou", student_telemetry.hard_iou)):
+            v = fn(logits, gt)
+            if v is not None:
+                means[(name, metric)].add(float(v))
+        if name == "teacher":
+            continue
+        prob = torch.sigmoid(logits)
+        for metric, v in (("corr_logits", student_telemetry.pearson(logits, t_logit)),
+                          ("corr_residuals", student_telemetry.pearson(prob - gt, t_prob - gt)),
+                          ("abs_prob_diff", float((prob - t_prob).abs().mean()))):
+            if v is not None:
+                means[(name, metric)].add(float(v))
+
+
+def _study_accumulate(comp, student, sam3_student):
+    """Adds the loss COMPONENTS of one trusted frame (device tensors; they are read out once per step, so no extra synchronisation per frame): the distilled student's teacher term and truth term,
+    the SAM3 student's truth term and, for the frames that have a SAM 3 mask, its SAM 3 term."""
+    p = student.module.last_parts
+    comp["kd_s"] = comp["kd_s"] + p["kd"]
+    comp["sup_s"] = comp["sup_s"] + p["sup"]
+    if sam3_student is not None:
+        q = sam3_student.module.last_parts
+        comp["sup_3"] = comp["sup_3"] + q["sup"]
+        if q["kd"] is not None:
+            comp["kd_3"] = comp["kd_3"] + q["kd"]
+            comp["n_3"] += 1
+
+
+def _study_config(study, parts, teacher, students, train_dataloader, steps_per_epoch, epochs):
+    """What the paper's table of methods needs: the models, their sizes, the settings, the hardware, whether the energy counter worked. Rank 0 writes it (no collective here)."""
+    def n_params(m):
+        return int(sum(p.numel() for p in m.parameters()))
+    keys = ("STUDENT_LR", "STUDENT_WEIGHT_DECAY", "STUDENT_OPT", "STUDENT_KD", "STUDENT_KD_WEIGHT", "STUDENT_KD_TEMP", "STUDENT_PRIOR_WEIGHT", "STUDENT_PAD_MASK", "STUDENT_BATCH_SIZE",
+            "STUDENT_SAM3_KD_WEIGHT", "STUDENT_SAM3_MIN_SCORE", "STUDENT_REJECTED_AS", "TEACHER_LR", "TEACHER_OPT", "TEACHER_WEIGHT_DECAY", "GRAD_CLIP_NORM", "SEG_WARMUP_STEPS", "TEACHER_STUDENT_EPOCHS")
+    cuda = torch.cuda.is_available()
+    return {
+        "models": [n for n, _, _, _ in parts], "arms": sorted(_student_arms()), "epochs": epochs, "steps_per_epoch": steps_per_epoch,
+        "world_size": study.world, "batch_size_per_gpu": train_dataloader.batch_size,
+        "params": {"teacher_decoder_trained": n_params(teacher.sam_decoder), "teacher_text_encoder_frozen": n_params(teacher.text_encoder), "teacher_prior_frozen": n_params(teacher.prior),
+                   **{n: n_params(m) for n, m in students.items()}},
+        "hyperparameters": {k: HYPERPARAMS.get(k) for k in keys},
+        "hardware": {"gpu": torch.cuda.get_device_name(0) if cuda else "cpu", "cuda": torch.version.cuda, "torch": torch.__version__, "nodes": os.environ.get("SLURM_JOB_NUM_NODES"),
+                     "node_list": os.environ.get("SLURM_JOB_NODELIST")},
+        "energy": {"nvml_available": bool(getattr(study.meter, "available", False)), "source": getattr(study.meter, "energy_source", None), "error": getattr(study.meter, "error", None),
+                   "distinct_gpus_measured": study.gpu_ids_unique, "scope": "GPU board power only (not CPU, memory, network or cooling); per-model figures are an attribution by share of measured GPU time"},
+        "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+    }
+
+
+def _study_flops(teacher, student, ablation, sam3_student, frame, txt, mem_t, mem_s, mem_a, mem_3):
+    """FLOPs of ONE forward frame of each model (matrix multiplications and convolutions only, so attention's softmax and the elementwise work are not counted: a lower bound), by the torch profiler.
+    Rank 0 only: it runs the BARE modules (no collective), in eval mode and without gradients, and puts the training mode back exactly as the loop sets it (teacher.sam_decoder and the students;
+    the frozen text encoder and Prior are never touched), so nothing in the training changes."""
+    out = {}
+
+    def measure(name, switch, fn):
+        switch.eval()
+        try:
+            with torch.no_grad():
+                out[name] = student_telemetry.count_forward_flops(fn)
+        finally:
+            switch.train()
+
+    measure("teacher_forward_incl_text_encoder_and_prior", teacher.sam_decoder, lambda: teacher.forward_frame(frame, txt, mem_t, 0, distributed=False))
+    measure("student", student.module, lambda: student.module(frame, txt, mem_s, 0))
+    measure("ablation", ablation.module, lambda: ablation.module(frame, txt, mem_a, 0))
+    if sam3_student is not None:
+        measure("sam3", sam3_student.module, lambda: sam3_student.module(frame, txt, mem_3, 0))
+    return {"flops_per_frame_forward": out, "flops_note": "matmul + convolution FLOPs by torch.profiler at the first training frame; a lower bound (attention softmax and elementwise ops are not counted)"}
+
+
+def _wandb_run_identity():
+    """The student phase is its OWN W&B run, named differently from every other run of the project, so the trial can be found and compared by name. Only for a job whose sole stage is `student`
+    (a job that also trains CLIP, the Prior or the decoder keeps W&B's default name, because the run is shared by all its phases). STUDY_NAME fixes the name AND the run id, so a continuation job
+    (the 48 h limit) resumes the same W&B run: give a NEW name for a new trial, or the old run is appended to."""
+    if not HYPERPARAMS["STUDY_METRICS"] or _stages() != {"student"}:
+        return {}
+    job = os.environ.get("SLURM_JOB_ID", "local")
+    name = HYPERPARAMS["STUDY_NAME"] or f"student-study-{job}"
+    ident = {"name": name, "group": "student-study", "job_type": "student-study",
+             "tags": ["student-study", "arms-" + "+".join(sorted(_student_arms())), f"kd-{HYPERPARAMS['STUDENT_KD']}", f"variant-{os.environ.get('SAM_VARIANT', 'legacy')}"],
+             "notes": "All models of the student phase trained jointly in one process on identical batches (same GPUs, same wall clock); they differ only in their loss. Per-model energy is an attribution."}
+    if HYPERPARAMS["STUDY_NAME"]:
+        ident.update(id=re.sub(r"[^A-Za-z0-9_-]", "-", HYPERPARAMS["STUDY_NAME"]), resume="allow")
+    return ident
+
+
+def _student_order(gstep, names, study):
+    """The order the students run in at this step (forward, backward and optimizer step). While the study measures, it goes through every permutation in turn, one per profiled block, because a model's
+    measured time depended on where in the sequence it ran (job 4967621: the ablation, always last, showed a backward twice the distilled student's, which does strictly more work). A function of the
+    global step alone, so every rank uses the same order and the DDP collectives stay matched. With the study off the order is fixed."""
+    if not study.enabled:
+        return list(names)
+    orders = list(itertools.permutations(names))
+    return list(orders[(gstep // study.profile_every) % len(orders)])
 
 
 # ======== SAM Student Training ========
@@ -1765,6 +1896,7 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
         for m in all_students:
             m.eval()
         val_means = [_FiniteMean() for _ in parts]             # in the order of `parts`: teacher, student, ablation (, SAM3-distilled)
+        xval = _study_val_means([n for n, _, _, _ in parts]) if study.enabled else {}
         with _val_grad_mode():
             for v_batch in val_dataloader:
                 if v_batch is None: continue
@@ -1796,14 +1928,38 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                         val_means[2].add(iou_loss(ablation_out, v_mask[:, t]).item())
                         if sam3_student is not None:
                             val_means[3].add(iou_loss(sam3_student_out, v_mask[:, t]).item())
+                        if study.enabled:
+                            _study_val_frame(xval, {"teacher": teacher_out, "student": student_out, "ablation": ablation_out, **({"sam3": sam3_student_out} if sam3_student is not None else {})}, v_mask[:, t])
         teacher.sam_decoder.train()
         for m in all_students:
             m.train()
-        _all_reduce_means(val_means, local_device)
+        _all_reduce_means(val_means + list(xval.values()), local_device)           # the study's metrics ride in the same collective
+        study_val.clear()
+        study_val.update({k: m.mean() for k, m in xval.items() if m.n > 0})
         val_stats.update(bad=[m.bad for m in val_means], n=val_means[0].n + val_means[0].bad)
         return tuple(m.mean() for m in val_means)
 
     val_stats = {"bad": [0] * len(parts), "n": 0}
+    # ---- the study (CHANGES.md 7zzzf): every hook below is a no-op when STUDY_METRICS=0
+    study = student_telemetry.StudyTelemetry(
+        names=[n for n, _, _, _ in parts], run=run, is_main=is_main_process(), world_size=dist.get_world_size() if dist.is_initialized() else 1, device=local_device,
+        torch_module=torch, dist_module=dist, checkpoint_dir=HYPERPARAMS["CHECKPOINT_DIR"], job_id=os.environ.get("SLURM_JOB_ID", str(os.getpid())),
+        log_every=HYPERPARAMS["STUDY_LOG_EVERY"], profile_every=HYPERPARAMS["STUDY_PROFILE_EVERY"], enabled=bool(HYPERPARAMS["STUDY_METRICS"]))
+    study_val, best_val = {}, {}
+
+    def run_eval(gstep):
+        """evaluate() (every rank, same step) plus the study's validation record. The losses are exactly what evaluate() returned before; the extra metrics come out of the same pass."""
+        t_eval = time.time()
+        vals = evaluate()
+        metrics = {n: {"loss": float(v)} for (n, _, _, _), v in zip(parts, vals)}
+        for (n, m), v in study_val.items():
+            metrics[n][m] = v
+        for n, d in metrics.items():
+            if math.isfinite(d["loss"]):
+                best_val[n] = min(best_val.get(n, float("inf")), d["loss"])
+        study.log_val(gstep, metrics, time.time() - t_eval, best=dict(best_val))
+        return vals
+
     val_note = lambda: (f"; {val_stats['n']} validation frames"                                                                                                    # noqa: E731
                         + (f"; non-finite losses left out: teacher {val_stats['bad'][0]}, student {val_stats['bad'][1]}, "
                            f"ablation {val_stats['bad'][2]}" + (f", SAM3-distilled {val_stats['bad'][3]}" if sam3_student is not None else "") if any(val_stats["bad"]) else ""))
@@ -1823,6 +1979,10 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
         dist.barrier()
         if is_main_process():
             print("[Sync] All ranks ready. Starting joint training loop.")
+    study.log_config(_study_config(study, parts, teacher, {n: m for n, m in (("student", student), ("ablation", ablation_student), ("sam3", sam3_student)) if m is not None},
+                                   train_dataloader, steps_per_epoch, epochs))
+    flops_todo = True
+    gstep = completed - 1                      # the global step (over epochs) the study labels its records with
 
     sampler = train_dataloader.sampler
     health = {name: {"bad_streak": 0, "skipped": 0} for name, _, _, _ in parts}
@@ -1843,13 +2003,20 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
             sampler.set_epoch(epoch)
         if hasattr(sampler, "skip"):
             sampler.skip = first_batch * (train_dataloader.batch_size or 1)
-        t_epoch = t_report = time.time()
+        t_epoch = t_report = t_prev_end = time.time()
         batch_idx = first_batch - 1
 
         for batch_idx, batch in enumerate(train_dataloader, start=first_batch):
             if batch_idx >= steps_per_epoch:
                 break
-            if batch is None: continue
+            gstep = epoch * steps_per_epoch + batch_idx
+            if batch is None:
+                study.end_step(gstep)                  # EVERY rank counts every iteration: the interval's flush holds collectives and must happen at the same step everywhere
+                continue
+            t_batch = time.time()
+            study.add("data_wait_s", t_batch - t_prev_end)       # time spent waiting for the batch (the data loader), evaluation and checkpointing excluded
+            study.begin_step(gstep)
+            order = _student_order(gstep, ["student", "ablation"] + (["sam3"] if sam3_student is not None else []), study)
 
             if len(batch) == 5:                       # the loader of a run with distillation-only entries (STUDENT_REJECTED_DIR): a last list of flags
                 images, true_masks, texts, sam3_masks, distill_flags = batch
@@ -1864,6 +2031,7 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
             current_batch_prior_loss_sum = 0.0
             frames_in_batch = 0                       # frames of TRUSTED samples: the losses logged below are theirs; a distillation-only sample's loss is logged apart
             kd_only_sum, kd_only_frames, prior_only_sum = 0.0, 0, 0.0
+            comp = {"kd_s": 0.0, "sup_s": 0.0, "kd_3": 0.0, "sup_3": 0.0, "n_3": 0}         # the study's loss components of this step (sums over the trusted frames)
 
             for _, _, opt, _ in parts:
                 opt.zero_grad()
@@ -1888,25 +2056,35 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                 mem_a = ablation_student.module.init_memory(img.shape[0], local_device)
                 mem_3 = sam3_student.module.init_memory(img.shape[0], local_device) if sam3_student is not None else None
 
+                if flops_todo and study.enabled and is_main_process():          # once, rank 0 only: no collective inside
+                    flops_todo = False
+                    study.log_config(_study_flops(teacher, student, ablation_student, sam3_student, img[:, 0], txt, mem_t, mem_s, mem_a, mem_3), key="study_flops")
+
                 for t in range(T):
                     last = (s == len(images) - 1) and (t == T - 1)
                     with _grad_sync(last, *all_ddp):
-                        teacher_out, mem_t_new = teacher.forward_frame(img[:, t], txt, mem_t, t)
-                        student_out, mem_s_new = student(img[:, t], txt, mem_s, t)
-                        ablation_out, mem_a_new = ablation_student(img[:, t], txt, mem_a, t)
-                        sam3_student_out, mem_3_new = sam3_student(img[:, t], txt, mem_3, t) if sam3_student is not None else (None, None)
+                        with study.seg("teacher_fwd"):
+                            teacher_out, mem_t_new = teacher.forward_frame(img[:, t], txt, mem_t, t)
+                        models_, mems_, fwd = {"student": student, "ablation": ablation_student, "sam3": sam3_student}, {"student": mem_s, "ablation": mem_a, "sam3": mem_3}, {}
+                        for name_ in order:                      # see _student_order
+                            with study.seg(f"{name_}_fwd"):
+                                fwd[name_] = models_[name_](img[:, t], txt, mems_[name_], t)
+                        (student_out, mem_s_new), (ablation_out, mem_a_new) = fwd["student"], fwd["ablation"]
+                        sam3_student_out, mem_3_new = fwd.get("sam3", (None, None))
 
                         # the losses of this frame; a trusted sample as before, a distillation-only one on the teacher's mask alone (see _student_frame_losses). The ablation gets
                         # no teacher influence whatsoever: ground-truth supervision only.
-                        L = _student_frame_losses(student, ablation_student, sam3_student, teacher_out, student_out, ablation_out, sam3_student_out, mask[:, t], sam3_target,
-                                                  teacher.last_prior, student_prior_weight, bool(distill_only), HYPERPARAMS["STUDENT_REJECTED_KD_SCALE"])
+                        with study.seg("loss"):
+                            L = _student_frame_losses(student, ablation_student, sam3_student, teacher_out, student_out, ablation_out, sam3_student_out, mask[:, t], sam3_target,
+                                                      teacher.last_prior, student_prior_weight, bool(distill_only), HYPERPARAMS["STUDENT_REJECTED_KD_SCALE"])
 
                         # each model's gradient for a sample is the mean over its frames (see train_SAM_decoder)
-                        (L["teacher"] / T).backward(retain_graph=True)
-                        (L["student_total"] / T).backward()
-                        (L["ablation"] / T).backward()
-                        if L["sam3"] is not None:
-                            (L["sam3"] / T).backward()
+                        with study.seg("teacher_bwd"):
+                            (L["teacher"] / T).backward(retain_graph=True)
+                        losses_ = {"student": L["student_total"], "ablation": L["ablation"], "sam3": L["sam3"]}
+                        for position_, name_ in enumerate(order, start=1):
+                            with study.seg(f"{name_}_bwd", position=position_):
+                                (losses_[name_] / T).backward()
 
                     if distill_only:
                         kd_only_sum += L["student_mask"].item()
@@ -1921,6 +2099,8 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                         current_batch_ablation_loss_sum += L["ablation"].item()
                         if L["sam3"] is not None:
                             current_batch_sam3_student_loss_sum += L["sam3"].item()
+                        if study.enabled:
+                            _study_accumulate(comp, student, sam3_student)
 
                     mem_t = mem_t_new.detach()
                     mem_s = mem_s_new.detach()
@@ -1933,9 +2113,11 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
             models_by_name = {"teacher": teacher.sam_decoder, "student": student, "ablation": ablation_student}
             if sam3_student is not None:
                 models_by_name["sam3"] = sam3_student
-            for name, _, opt, _ in parts:
-                _step_or_skip(opt, models_by_name[name].parameters(), health[name])
-                schedulers[name].step()
+            optimizers_ = {n_: o_ for n_, _, o_, _ in parts}
+            for name in ["teacher", *order]:
+                with study.seg(f"{name}_opt"):
+                    _step_or_skip(optimizers_[name], models_by_name[name].parameters(), health[name])
+                    schedulers[name].step()
 
             if frames_in_batch > 0:                   # a step whose samples were all distillation-only has no trusted loss: it is left out of the epoch averages
                 batch_count += 1
@@ -1949,6 +2131,28 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                 total_student_loss += avg_batch_student_loss
                 total_ablation_loss += avg_batch_ablation_loss
                 total_sam3_student_loss += avg_batch_sam3_student_loss
+            if study.enabled:
+                if frames_in_batch > 0:
+                    study.add("loss/teacher", avg_batch_teacher_loss)
+                    study.add("loss/student", avg_batch_student_loss)                              # the training objective's mask part: teacher term + truth term
+                    study.add("loss/ablation", avg_batch_ablation_loss)
+                    study.add("kd/student", float(comp["kd_s"]) / frames_in_batch)                 # the teacher term alone, as the student's own measure of it (before its weight)
+                    study.add("sup/student", float(comp["sup_s"]) / frames_in_batch)               # the truth term alone
+                    if student_prior_weight > 0:
+                        study.add("prior/student", avg_batch_prior_loss)
+                    if sam3_student is not None:
+                        study.add("loss/sam3", avg_batch_sam3_student_loss)
+                        study.add("sup/sam3", float(comp["sup_3"]) / frames_in_batch)
+                        if comp["n_3"] > 0:
+                            study.add("kd/sam3", float(comp["kd_3"]) / comp["n_3"])                # over the frames that HAVE a SAM 3 mask
+                        study.add("sam3_frac", comp["n_3"] / frames_in_batch)
+                for name_, h_ in health.items():
+                    study.add(f"grad/{name_}", h_.get("grad_norm"))
+                study.add("step_s", time.time() - t_batch)
+                study.end_step(gstep, extra_flat={"train/epoch": epoch + 1, "train/skipped_steps": sum(h_["skipped"] for h_ in health.values()),
+                                                  "train/samples": (gstep + 1) * study.world * (train_dataloader.batch_size or 1),
+                                                  **{f"train/{n_}/lr": sch.get_last_lr()[0] for n_, sch in schedulers.items()}})
+            t_prev_end = time.time()
 
             if batch_idx % HYPERPARAMS["SEG_LOG_EVERY"] == 0 and is_main_process():
                 t_lr = schedulers["teacher"].get_last_lr()[0]
@@ -1984,10 +2188,11 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
                 })
 
             if batch_idx > 0 and batch_idx % HYPERPARAMS["SAVE_FREQ"] == 0:
-                vals = evaluate()                          # every rank, at this same step: the mean over the whole validation split
+                vals = run_eval(gstep)                     # every rank, at this same step: the mean over the whole validation split
                 if is_main_process():                      # saving and logging stay on rank 0
                     save(f"{epoch+1}_batch_{batch_idx}", vals)
                     print(f"Saved Joint Phase partial epoch {epoch+1} batch {batch_idx}({val_text(vals)}{val_note()})")
+                t_prev_end = time.time()
 
         if is_main_process():
             avg_epoch_teacher_loss = total_teacher_loss / batch_count if batch_count > 0 else 0
@@ -1996,12 +2201,13 @@ def train_student(train_dataloader, val_dataloader, teacher_start_weights, stude
             avg_epoch_sam3_student_loss = total_sam3_student_loss / batch_count if batch_count > 0 else 0
             print(f"Student Epoch {epoch+1} Avg Losses - Teacher: {avg_epoch_teacher_loss:.4f}, Student: {avg_epoch_student_loss:.4f}, "
                   f"Ablation: {avg_epoch_ablation_loss:.4f}" + (f", SAM3-Distilled: {avg_epoch_sam3_student_loss:.4f}" if sam3_student is not None else "") + f" ({(time.time() - t_epoch) / 3600:.2f} h)")
-        vals = evaluate()                                  # every rank (see above)
+        vals = run_eval((epoch + 1) * steps_per_epoch - 1)  # every rank (see above)
         if is_main_process():
             save(f"{epoch+1}_complete", vals)
             print(f"Saved Joint Phase epoch {epoch+1} ({val_text(vals)}{val_note()})")
     if is_main_process():
         print("Student training completed.\n")
+    study.finish(last_step=gstep)                   # every rank: it flushes the last, partial interval
 
 def train_student_sam3_only(train_dataloader, val_dataloader, sam3_student_start_weights, run, start_epoch=0, start_batch=0):
     """The SAM3-distilled student ALONE (STUDENT_ARMS=sam3, CHANGES.md 7zzy): no CLIP, no Prior, no teacher decoder and no other student, so no teacher forward pass at all. It sees the same
@@ -2326,7 +2532,8 @@ def main(hf_token, wandb_key):
         run = wandb_safe.init_wandb(
             project=HYPERPARAMS["WANDB_PROJECT_NAME"],
             entity=HYPERPARAMS["WANDB_ENTITY_NAME"],
-            config=HYPERPARAMS
+            config=HYPERPARAMS,
+            **_wandb_run_identity()                    # a student-only job is its own, separately named run (CHANGES.md 7zzzf)
         )
     else:
         # Other processes get a mock run object that does nothing

@@ -3,7 +3,8 @@
 DAM-3B (data/dam_captioner.py) names the region far better than the first captioner, but it writes sentences ("the sky is a clear, vibrant blue with no clouds visible"),
 often cut off at its token limit, however it is asked. This is a second, TEXT-ONLY step: a local instruction model (Qwen2.5-7B-Instruct, already in scratch as the caption
 judge) rewrites each one as "clear blue sky". It sees no picture, so it cannot repair a wrong name, and it must not add anything: a label with a word that is not in the
-description, or one that drops the thing the description is about, is refused and the row gets a safe fallback (that thing alone, or else the description unchanged).
+description, or one that drops the thing the description is about, is refused and the row gets a safe fallback (that thing alone, or else the description).
+Every caption written, fallbacks included, then starts with "the" ("the clear blue sky"), as a request for that one thing would (CHANGES.md 7zzzr).
 
     python data/shorten_captions.py --input review/pilot_dam_<time>/recaption_dam-name.jsonl --make-review review_dam_short
 """
@@ -49,6 +50,7 @@ SELFCHECK = (                                                                   
 )
 GENERIC_WORDS = frozenset("object surface area region part portion section image picture view thing item structure visible".split())
 ARTICLES = ("a ", "an ", "the ")
+DETERMINERS = frozenset("this that these those my your his her its our their some any each every".split())     # "the" cannot go in front of these
 SUBJECT = re.compile(r"^(?:the )?(?:visible (?:part|portion) of (?:the |a |an ))?(?:the )?([a-z]+(?: [a-z]+){0,2}?) (?:is|are|features|has|have|consists|appears)\b")
 
 
@@ -115,13 +117,25 @@ def label_problems(label, description):
     return problems
 
 
+def with_the(caption):
+    """"blue sky" -> "the blue sky": a leading "a" or "an" becomes "the", a caption starting with another determiner is left alone, an empty one stays empty."""
+    t = (caption or "").strip()
+    parts = t.split(None, 1)
+    if not parts or parts[0].lower() in DETERMINERS:
+        return t
+    if parts[0].lower() in ("a", "an", "the"):
+        t = parts[1] if len(parts) > 1 else ""
+    return "the " + t if t else ""
+
+
 def finish(raw, description):
-    """(caption to use, problem or None) from the model's answer. A refused answer is replaced by the thing the description is about, or by the description itself."""
+    """(caption to use, problem or None) from the model's answer. A refused answer is replaced by the thing the description is about, or by the description itself.
+    The label is checked without its article; the caption returned starts with "the"."""
     label = tidy_label(raw)
     problems = label_problems(label, description)
     if not problems:
-        return label, None
-    return subject_of(description) or description, ",".join(problems)
+        return with_the(label), None
+    return with_the(subject_of(description) or description), ",".join(problems)
 
 
 class CaptionShortener:

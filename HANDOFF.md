@@ -33,7 +33,8 @@ Text-prompted segmentation: CLIP text encoder -> Prior -> SAM-style teacher deco
 - **The user's labels on the shortened captions** (`review_dam_short/review_dam_short_labels.jsonl`, 16 Dec): 281 good, 19 bad; **93.1 % good** weighted over all masks, against about 49 % for the old captions on the same 300 masks (167 went bad to good, 12 good to bad). By group, good out of 100: kept 93, judge-rejected 95, rule-rejected 93. Score again with `python3 data/judge_review.py score --labels review_dam_short/review_dam_short_labels.jsonl` (ignore its judge-threshold lines).
 - **The user edited all 300 captions**, mostly by putting "the" in front. Weighted: 81.5 % needed nothing but the article; counting as bad every "good" row whose words the user replaced gives 90.3 %. Pass under the 85 % bar except on the strictest reading, which also counts added detail as failure. The bar was proposed before the score was known; the user has not explicitly fixed one.
 - **The 19 bad ones:** about 11 name the wrong thing, often a neighbour of a background mask (sky called "modern building"); the rest name clothing or a held item instead of the person, or miss or get wrong a detail ("car door" shortened to "door").
-- **Open choice for the user:** should training captions start with "the", as their edits do? It would be a rule in `data/shorten_captions.py`, and should match however the validation captions are written.
+- **Captions start with "the"** (user's decision, so that a request names one particular thing): `with_the` in `data/shorten_captions.py`; the rules (version 3) look past the article. Validation captions and typed prompts should be written the same way. Existing data keeps its old captions until recaptioned; the full recaption run does not exist yet and must go through `finish`.
+- **Possible improvement, not requested:** 39 of the 300 are one word after "the" ("the boy"), 16 of them because the shortener's "keep the subject" guard fell back to the subject alone and dropped the detail.
 - Label files are excluded from git (`review*/`). The drive holds the only reliable copy.
 - Next: recaption all 11,255,988 masks (needs batching first: unbatched, DAM is about 2,405 V100-hours and shortening about 1,660), rebuild the pack, have the user correct the 1,200 validation captions, retrain the teacher and check it uses the text, relabel with SAM 3, train the students.
 
@@ -71,7 +72,6 @@ The rebuilt checkpoints are **already in `weights/`** under the names the code l
 
 ## Open items
 1. The drive copy, then its checks (above).
-2. Captions: whether to start them with "the" (above).
-3. Choose new compute and port the job scripts. Nothing can be recaptioned or trained until this is settled.
-4. Rotate the Hugging Face and W&B keys: they sit unencrypted on the drive (`img/secrets/`), also inside old file versions kept for recovery.
-5. Ask the cluster's support whether `barn` can be restored and how long `scratch` will be kept.
+2. Choose new compute and port the job scripts. Nothing can be recaptioned or trained until this is settled.
+3. Rotate the Hugging Face and W&B keys: they sit unencrypted on the drive (`img/secrets/`), also inside old file versions kept for recovery.
+4. Ask the cluster's support whether `barn` can be restored and how long `scratch` will be kept.

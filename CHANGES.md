@@ -1556,3 +1556,15 @@ The user committed and pushed the offload and recovery state. `HANDOFF.md` now r
 **Not changed:** no code. Open: whether captions should start with "the"; where to run the full recaption (needs batching first).
 
 **Drive copy.** The copy started by the Claude Code session was stopped at the user's request; the user's Terminal copy (`img/tools/copy_the_rest.sh`, waiting on the lock) took over at 20:04 and resumes the partial files.
+
+## 7zzzr. Captions start with "the" (16 Dec 2026, user's decision)
+
+**Why.** So that a caption reads as a request for one particular thing. In labelling, the user had put "the" in front of almost every caption.
+
+**Changed.** `data/shorten_captions.py`: `with_the`, applied to every caption the step writes, fallbacks included. A leading "a"/"an" becomes "the"; a caption starting with another determiner ("this", "his", "some", ...) is left alone; an empty one stays empty. The label is checked against the description before the article is added. `data/caption_rules.py` (rule version 3): a leading article does not count for "generic" and "too_short", which "the object" would otherwise have passed.
+
+**Scope.** Captions written from now on. Existing training and validation data keeps its old captions until the recaption is run.
+
+**Tested** (laptop): the 300 real captions replayed from the pilot's saved model answers, no model loaded. All 300 start with "the"; 249 are now exactly the user's corrected caption (0 before); no rule verdict changed; unit cases; the whole command end to end; Python 3.9 parse. **Not tested:** a run with the model on a GPU (the prompt and the model call are unchanged).
+
+**Still general.** 39 of the 300 are one word after "the" ("the building", "the boy"), 16 of them from the fallback that keeps only the subject.

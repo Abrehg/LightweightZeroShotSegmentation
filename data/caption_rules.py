@@ -21,7 +21,8 @@ human-labelled sample in data/judge_review.py are what set the final bar.
 """
 import re
 
-RULE_VERSION = 2          # 2: repetition looks at content words only (function words repeat naturally in a 15-word caption)
+RULE_VERSION = 3          # 2: repetition looks at content words only (function words repeat naturally in a 15-word caption)
+                          # 3: a leading article does not count for "generic" and "too_short" ("the object" says as little as "object")
 MAX_WORDS = 25
 FUNCTION_WORDS = frozenset("a an the of in on at to with and or but is are was were be been it its it's by for from that this these those which who "
                            "as has have had into onto over under near there their his her him them than then also very".split())
@@ -67,9 +68,10 @@ def rule_reasons(text):
         letters = [c for c in t if c.isalpha()]
         if letters and sum(1 for c in letters if ord(c) > 127) / len(letters) > 0.10:
             reasons.append("non_ascii")
-    if t.lower().strip(" .,!?") in GENERIC or (len(low) == 1 and low[0] in GENERIC):
+    bare = low[1:] if len(low) > 1 and low[0] in ("a", "an", "the") else low        # the caption without its leading article
+    if t.lower().strip(" .,!?") in GENERIC or (len(bare) == 1 and bare[0] in GENERIC):
         reasons.append("generic")
-    elif not any(len(w) >= 2 for w in low):
+    elif not any(len(w) >= 2 for w in bare):
         reasons.append("too_short")        # only single letters, e.g. "a b"; "tv" and "an ox" are fine
     if len(low) > MAX_WORDS:
         reasons.append("too_long")

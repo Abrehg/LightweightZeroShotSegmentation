@@ -1,4 +1,9 @@
-# Handoff for the next Claude Code session (written 16 Dec 2026)
+# Handoff for the next Claude Code session (written 16 Dec 2026, updated about 20:15)
+
+## Where things stand
+1. **The drive copy is still running, from a Terminal window the user opened.** No Claude Code session owns it. Let it finish (see "Drive copy" below).
+2. **The shortened captions pass:** 93.1 % good on the user's labels, against the proposed bar of 85 % (see "Captions" below).
+3. **Next:** choose where to recaption all 11.3 M masks, and batch the two caption steps before doing it.
 
 ## Read this first
 - **The cluster (IBM POWER9 + V100, Slurm) is being wound down and was losing data.** Between 13 and 16 Dec, files in the project area (`barn/`) turned into zero bytes while keeping their size, some of them while being copied. `scratch/` sampled intact on 16 Dec. Do not trust anything read from the cluster without checking it.
@@ -25,8 +30,12 @@ Text-prompted segmentation: CLIP text encoder -> Prior -> SAM-style teacher deco
 - The captions in the training data are about 49 % good by the user's 300 hand labels (67 % of those kept by the filters).
 - DAM-3B (`data/dam_captioner.py`; non-commercial licence) is given the image and the mask. On a blind rating by the assistant of 72 masks it named the right thing for 91 % against 44 % for the old captions. **This has not been confirmed by the user's labels.**
 - DAM writes long sentences, so `data/shorten_captions.py` (Qwen2.5-7B, text only) shortens them. Run on the 300 (job 4976832): self-check 5/5, 16 answers refused and replaced. Its "keep the subject" guard may be too strict (e.g. "the person is wearing a blue t-shirt" falls back to "person").
-- **Waiting on the user:** label `review_dam_short/index.html` (self-contained, opens in any browser) and put the downloaded `review_dam_short_labels.jsonl` in `review_dam_short/`. Proposed bar: 85 % good over all masks (the user has not fixed one). Then `python data/judge_review.py score ...` or weight by group: kept 62.9 %, judge-rejected 7.1 %, rule-rejected 30 %.
-- If it passes: recaption all 11,255,988 masks (needs batching first: unbatched, DAM is about 2,405 V100-hours and shortening about 1,660), rebuild the pack, have the user correct the 1,200 validation captions, retrain the teacher and check it uses the text, relabel with SAM 3, train the students.
+- **The user's labels on the shortened captions** (`review_dam_short/review_dam_short_labels.jsonl`, 16 Dec): 281 good, 19 bad; **93.1 % good** weighted over all masks, against about 49 % for the old captions on the same 300 masks (167 went bad to good, 12 good to bad). By group, good out of 100: kept 93, judge-rejected 95, rule-rejected 93. Score again with `python3 data/judge_review.py score --labels review_dam_short/review_dam_short_labels.jsonl` (ignore its judge-threshold lines).
+- **The user edited all 300 captions**, mostly by putting "the" in front. Weighted: 81.5 % needed nothing but the article; counting as bad every "good" row whose words the user replaced gives 90.3 %. Pass under the 85 % bar except on the strictest reading, which also counts added detail as failure. The bar was proposed before the score was known; the user has not explicitly fixed one.
+- **The 19 bad ones:** about 11 name the wrong thing, often a neighbour of a background mask (sky called "modern building"); the rest name clothing or a held item instead of the person, or miss or get wrong a detail ("car door" shortened to "door").
+- **Open choice for the user:** should training captions start with "the", as their edits do? It would be a rule in `data/shorten_captions.py`, and should match however the validation captions are written.
+- Label files are excluded from git (`review*/`). The drive holds the only reliable copy.
+- Next: recaption all 11,255,988 masks (needs batching first: unbatched, DAM is about 2,405 V100-hours and shortening about 1,660), rebuild the pack, have the user correct the 1,200 validation captions, retrain the teacher and check it uses the text, relabel with SAM 3, train the students.
 
 ## What was lost and recovered
 | Item | State |
@@ -53,8 +62,16 @@ The rebuilt checkpoints are **already in `weights/`** under the names the code l
 - SAM 3 labels were made from the old captions and must be redone after recaptioning.
 - Check the copy's state before relying on it: `img/catalog/transfer.log`, `python img/tools/offload.py --verify`.
 
+## Drive copy
+- `bash img/tools/copy_the_rest.sh` is running in the user's Terminal window (it took over at 20:04 on 16 Dec; the copy started by a Claude Code session is stopped). Keep that window open. Progress: `img/catalog/transfer.log` (`run_rest.out` belongs to the stopped run). The average MB/s it prints is far too low because it counts the 2.5 hours spent waiting; take the difference between two lines.
+- Order: judged records (642 GB), SA-V zip (162 GB), SAM 3 labels and test checkpoints (17 GB), training packs (589 GB), public models (55 GB). The SAM 3 model and the validation pack are already done.
+- At 20:08 on 16 Dec: 45 GB of the judged records, about 4.5 MB/s, a random sample of the four large part files had no empty pages, nothing on the drive's copy log had failed. At that speed: judged records about 18 Dec 09:30, everything about midday 20 Dec.
+- It needs the Mac awake and plugged in, the drive connected and the cluster mount up. Running it again after an interruption resumes.
+- **When it has finished:** `python3 img/tools/offload.py --verify`, then `python3 img/tools/catalog.py`, and check the manifest for `BLANK` or emptied files among the new ones (142 files were already blank at the source before this run).
+
 ## Open items
-1. Finish the drive transfer (`bash img/tools/copy_the_rest.sh`), then verify.
-2. The user's labels on the shortened captions.
-3. Choose new compute and port the job scripts.
+1. The drive copy, then its checks (above).
+2. Captions: whether to start them with "the" (above).
+3. Choose new compute and port the job scripts. Nothing can be recaptioned or trained until this is settled.
 4. Rotate the Hugging Face and W&B keys: they sit unencrypted on the drive (`img/secrets/`), also inside old file versions kept for recovery.
+5. Ask the cluster's support whether `barn` can be restored and how long `scratch` will be kept.

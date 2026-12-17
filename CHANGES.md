@@ -1542,3 +1542,17 @@ Also: `review_dam*/` added to `.gitignore` (the pilot writes dataset pictures th
 **Lost.** Some job logs, `diagnostics/` results, older pilot outputs, one local GitHub Desktop stash.
 
 **Checked (16 Dec).** `data/student_eval.py` on all 1,200 validation frames (laptop CPU) with the rebuilt text encoder and Prior and the run-1 weights: teacher 0.5560 [0.5344, 0.5759] (recorded 0.556 [0.535, 0.577]), distilled 0.4983 (0.498), ablation 0.4674 (0.468), paired distilled - ablation +0.0308 [0.0219, 0.0399] (+0.031 [0.022, 0.040]). The recovered set reproduces the results. Output: `diagnostics/student_eval_recovered_1216.json`.
+
+## 7zzzp. Handoff updated after the commit (16 Dec 2026)
+
+The user committed and pushed the offload and recovery state. `HANDOFF.md` now records where things stand: the drive copy still running (order, progress, what to check when it ends), and the user's labels on the shortened captions, made in the browser but not yet downloaded or scored, with the scoring command (tried on made-up labels only).
+
+## 7zzzq. The user's labels on the shortened captions; the drive copy handed to a Terminal window (16 Dec 2026)
+
+**Labels** (`review_dam_short/review_dam_short_labels.jsonl`, 300 masks, not in git): 281 good, 19 bad. Weighted over all scanned captions **93.1 % good**, against about 49 % for the old captions on the same masks (bad to good 167, good to bad 12). Good out of 100 by group: kept 93, judge-rejected 95, rule-rejected 93.
+
+**How far to trust it.** All 300 captions were edited, mostly by adding "the". Weighted: 81.5 % unchanged apart from the article; 90.3 % good if every "good" row with replaced words counts as bad. So it passes the proposed 85 % bar unless added detail also counts as failure. The 19 bad ones: about 11 name the wrong thing (often a neighbour of a background mask), the rest name part of a person instead of the person, or miss or get wrong a detail.
+
+**Not changed:** no code. Open: whether captions should start with "the"; where to run the full recaption (needs batching first).
+
+**Drive copy.** The copy started by the Claude Code session was stopped at the user's request; the user's Terminal copy (`img/tools/copy_the_rest.sh`, waiting on the lock) took over at 20:04 and resumes the partial files.

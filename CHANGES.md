@@ -1568,3 +1568,15 @@ The user committed and pushed the offload and recovery state. `HANDOFF.md` now r
 **Tested** (laptop): the 300 real captions replayed from the pilot's saved model answers, no model loaded. All 300 start with "the"; 249 are now exactly the user's corrected caption (0 before); no rule verdict changed; unit cases; the whole command end to end; Python 3.9 parse. **Not tested:** a run with the model on a GPU (the prompt and the model call are unchanged).
 
 **Still general.** 39 of the 300 are one word after "the" ("the building", "the boy"), 16 of them from the fallback that keeps only the subject.
+
+## 7zzzs. A shortened label that only dropped its subject keeps the detail (16 Dec 2026, user's go-ahead)
+
+**Why.** The shortener refused a model answer that left out what the description is about ("blue jacket" for "the boy is wearing a blue jacket") and wrote the subject alone ("the boy"): a general name, where a request should name the exact thing. 16 of the 300 took this fallback path or another.
+
+**Changed.** `data/shorten_captions.py`: `keep_detail`, used only when `lost_subject` is the sole fault. "wearing" gives "X in a Y" for clothing and "X with a Y" otherwise; "holding", "carrying", "riding" are kept; "features", "has", "with" give "X with Y"; in "X is a Y" only the words describing Y move to X ("navy shirt"). Another preposition, a negation, another clause or sentence, or another -ing verb between the verb and the named thing leaves the subject alone, as before. The result passes the same checks as a model label, and the row still records `lost_subject`.
+
+**Result** on the 300 (saved model answers replayed): 13 of the 16 fallbacks now carry detail ("the boy in a blue jacket", "the person with a blue backpack", "the white car door", those three exactly the user's corrections); the other 3 had further faults or nothing to move. Captions exactly equal to the user's correction: 247 before this change, 249 after. One word after "the": 39 before, 26 after. No other caption and no rule verdict changed. Three the user had accepted as one word are now longer ("the rugged wheel", "the grassy ground", "the billboard with a yellow tennis ball").
+
+**Limit.** The rule was written with these 16 in view, so they do not show how often it is right on new descriptions; 32 made-up cases, written by the same hand, behave as intended. Check a sample of the `lost_subject` rows of the first real run.
+
+**Tested** (laptop, no model): the above, the whole command end to end, Python 3.9 parse. The prompt and the model call are unchanged.

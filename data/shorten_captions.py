@@ -3,7 +3,8 @@
 DAM-3B (data/dam_captioner.py) names the region far better than the first captioner, but it writes sentences ("the sky is a clear, vibrant blue with no clouds visible"),
 often cut off at its token limit, however it is asked. This is a second, TEXT-ONLY step: a local instruction model (Qwen2.5-7B-Instruct, already in scratch as the caption
 judge) rewrites each one as "clear blue sky". It sees no picture, so it cannot repair a wrong name, and it must not add anything: a label with a word that is not in the
-description, or one that drops the thing the description is about, is refused and the row gets a safe fallback (that thing alone, or else the description).
+description, or one that drops the thing the description is about, is refused and the row gets a safe fallback. A label that only dropped that thing is joined back
+to it when the description shows how ("boy in a blue jacket", CHANGES.md 7zzzs); otherwise the fallback is the thing alone, or else the description.
 Every caption written, fallbacks included, then starts with "the" ("the clear blue sky"), as a request for that one thing would (CHANGES.md 7zzzr).
 
     python data/shorten_captions.py --input review/pilot_dam_<time>/recaption_dam-name.jsonl --make-review review_dam_short
@@ -52,6 +53,14 @@ GENERIC_WORDS = frozenset("object surface area region part portion section image
 ARTICLES = ("a ", "an ", "the ")
 DETERMINERS = frozenset("this that these those my your his her its our their some any each every".split())     # "the" cannot go in front of these
 SUBJECT = re.compile(r"^(?:the )?(?:visible (?:part|portion) of (?:the |a |an ))?(?:the )?([a-z]+(?: [a-z]+){0,2}?) (?:is|are|features|has|have|consists|appears)\b")
+# keep_detail: how a thing named in a description belongs to its subject
+WORD_OR_STOP = re.compile(r"[a-z]+(?:[-'][a-z]+)*|[.;:]")
+KEPT_VERBS = frozenset("wearing holding carrying riding".split())
+GARMENTS = frozenset("shirt t-shirt sweatshirt sweater hoodie jacket coat blouse dress gown robe suit uniform vest pants jeans shorts skirt outfit top polo jersey swimsuit clothing".split())
+HAVING = frozenset("with featuring features has have".split())                  # written "with"
+BREAKS = frozenset(". ; : on in at by from to into under over above below behind near next beside against around between is are was that which while who "
+                   "than like as without for not no".split())
+COLOURS = frozenset("red orange yellow green blue purple pink brown black white gray grey beige tan silver gold navy teal maroon turquoise".split())
 
 
 def words(text):
@@ -128,14 +137,66 @@ def with_the(caption):
     return "the " + t if t else ""
 
 
+def keep_detail(label, description):
+    """For a label that left the subject out ("blue jacket" for "the boy is wearing a blue jacket"): the two joined the way the description relates them, or None
+    when it does not clearly say how. "X is wearing a Y" -> "X in a Y" for clothing, else "X with a Y"; "X is holding Y" -> "X holding Y"; "X features/has Y",
+    "... with Y" -> "X with Y"; "X is a Y" names X again, so only the words that describe Y move over ("the shirt is a navy polo" -> "navy shirt")."""
+    text = (description or "").strip().lower()
+    m = SUBJECT.match(text)
+    if not m or not label:
+        return None
+    subject, verb = m.group(1).split(), m.group(0).split()[-1]
+    named = label.split()
+    extra = [w for w in named if w not in subject]
+    if not extra:
+        return None
+    own_noun = named[-1] not in subject                        # False: "white car" for "car door", where what is left describes the subject itself
+    target = named[-1] if own_noun else extra[-1]
+    tokens = [verb] + WORD_OR_STOP.findall(text[m.end():])
+    at = next((i for i in range(1, len(tokens)) if tokens[i] == target), None)
+    if at is None:
+        return None
+    between = tokens[1:at]                                     # everything from the verb to the named thing
+    # "sitting on a bench", "next to a house with ...", "not wearing", another sentence: the relation is not one we can write
+    if any(w in BREAKS or (w.endswith("ing") and w not in KEPT_VERBS and w not in HAVING) for w in between):
+        return None
+    link = next((w for w in reversed(between) if w in KEPT_VERBS or w in HAVING), verb if verb in HAVING else None)
+    if link:
+        if link == "wearing":                                  # "boy in a blue jacket", "person with a blue backpack"
+            join = ["in" if named[-1] in GARMENTS else "with"]
+        else:
+            join = [link if link in KEPT_VERBS else "with"]
+        article = []                                           # "a"/"an" only where the description has one in front of the thing
+        for w in reversed(tokens[1:next((i for i in range(1, at + 1) if tokens[i] == named[0]), 1)]):
+            if w in ("a", "an"):
+                article = ["an" if named[0][0] in "aeiou" else "a"]
+            if article or w in KEPT_VERBS or w in HAVING or w == "of":
+                break
+        options = [s + join + a + named for s in (subject, subject[-1:]) for a in (article, [])]
+    else:
+        if verb not in ("is", "are", "appears") or "the" in between or "of" in between or any(w in ("a", "an") for w in between[1:]):
+            return None
+        detail = extra[:-1] if own_noun and extra[-1] not in COLOURS else extra
+        if not detail:
+            return None
+        options = [detail + s for s in (subject, subject[-1:])]
+    for option in options:
+        joined = " ".join(option)
+        if not label_problems(joined, description):
+            return joined
+    return None
+
+
 def finish(raw, description):
-    """(caption to use, problem or None) from the model's answer. A refused answer is replaced by the thing the description is about, or by the description itself.
+    """(caption to use, problem or None) from the model's answer. An answer whose only fault is leaving the subject out is joined to it (keep_detail); any other
+    refused answer, or one that cannot be joined, is replaced by the thing the description is about, or by the description itself.
     The label is checked without its article; the caption returned starts with "the"."""
     label = tidy_label(raw)
     problems = label_problems(label, description)
     if not problems:
         return with_the(label), None
-    return with_the(subject_of(description) or description), ",".join(problems)
+    detailed = keep_detail(label, description) if problems == ["lost_subject"] else None
+    return with_the(detailed or subject_of(description) or description), ",".join(problems)
 
 
 class CaptionShortener:
